@@ -1,8 +1,16 @@
 const path = require('path');
 const XLSX = require('xlsx');
 const mammoth = require('mammoth');
+const bcrypt = require('bcryptjs');
 const pool = require('../../config/db');
 const employeesService = require('../employees/employees.service');
+const clientsService = require('../clients/clients.service');
+const privateClientsService = require('../private-clients/private-clients.service');
+const privateVisitsService = require('../private-visits/private-visits.service');
+const payrollPeriodService = require('../payroll-period/payroll-period.service');
+const rotaPeriodsService = require('../rota-periods/rota-periods.service');
+const attendanceService = require('../attendance/attendance.service');
+const { visitMatchKey, diffVisitFields } = require('../visits/visit-diff');
 
 const EXT_TO_TYPE = {
   '.xlsx': 'xlsx',
@@ -35,7 +43,23 @@ function coerceDate(v) {
     const d = String(v.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
-  return String(v).trim();
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  return s;
+}
+
+/** Normalise any date value to YYYY-MM-DD (MySQL DATE objects use UTC midnight). */
+function toYmd(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (v instanceof Date && !Number.isNaN(v.getTime())) {
+    const y = v.getUTCFullYear();
+    const m = String(v.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(v.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  return s.slice(0, 10);
 }
 
 // Extract HH:MM:SS from Excel times (Date on the 1899 epoch), ISO strings,
@@ -117,11 +141,14 @@ function resolveClientName(mapped) {
   let first =
     String(mapped.client_first_name ?? mapped.client_forename ?? '').trim() ||
     pickByHeader(mapped, ['client', 'fore']) ||
-    pickByHeader(mapped, ['client', 'first']);
+    pickByHeader(mapped, ['client', 'first']) ||
+    pickByHeader(mapped, ['client first']);
   let last =
     String(mapped.client_last_name ?? mapped.client_surname ?? '').trim() ||
     pickByHeader(mapped, ['client', 'sur']) ||
-    pickByHeader(mapped, ['client', 'last']);
+    pickByHeader(mapped, ['client', 'last']) ||
+    pickByHeader(mapped, ['client', 'second']) ||
+    pickByHeader(mapped, ['client second']);
   const full =
     String(mapped.client_name ?? '').trim() ||
     pickByHeader(mapped, ['client', 'name']) ||
@@ -170,14 +197,52 @@ function valueByHeader(mapped, includes) {
 // Never returns null/empty values.
 function resolveName(mapped) {
   let first =
-    String(mapped.first_name ?? '').trim() ||
-    valueByHeader(mapped, ['first name', 'first_name', 'forename', 'fore name', 'given']);
+    String(
+      mapped.carer_forename ??
+        mapped.carer_first_name ??
+        mapped.first_name ??
+        ''
+    ).trim() ||
+    valueByHeader(mapped, [
+      'carer forename',
+      'carer first',
+      'carer_first',
+      'first name',
+      'first_name',
+      'forename',
+      'fore name',
+      'given',
+    ]);
   let last =
-    String(mapped.last_name ?? '').trim() ||
-    valueByHeader(mapped, ['last name', 'last_name', 'surname', 'sur name', 'family']);
+    String(
+      mapped.carer_surname ??
+        mapped.carer_last_name ??
+        mapped.last_name ??
+        ''
+    ).trim() ||
+    valueByHeader(mapped, [
+      'carer surname',
+      'carer second',
+      'carer last',
+      'carer_last',
+      'second name',
+      'last name',
+      'last_name',
+      'surname',
+      'sur name',
+      'family',
+    ]);
   const full =
-    String(mapped.employee_name ?? mapped.name ?? '').trim() ||
-    valueByHeader(mapped, ['carer', 'care worker', 'staff', 'employee', 'worker', 'full name', 'name']);
+    String(mapped.employee ?? mapped.employee_name ?? mapped.name ?? '').trim() ||
+    valueByHeader(mapped, [
+      'carer',
+      'care worker',
+      'staff',
+      'employee',
+      'worker',
+      'full name',
+      'name',
+    ]);
 
   if (!first && full) {
     const parts = full.split(/\s+/);
@@ -199,6 +264,11 @@ function resolveName(mapped) {
 
 // Best-effort display name (skips the '-'/Unknown placeholders).
 function displayName(mapped) {
+  const carerFirst = String(mapped.carer_first_name ?? '').trim();
+  const carerLast = String(mapped.carer_last_name ?? '').trim();
+  if (carerFirst || carerLast) {
+    return [carerFirst, carerLast].filter(Boolean).join(' ');
+  }
   if (mapped.employee_name) return String(mapped.employee_name);
   if (mapped.name) return String(mapped.name);
   const { first, last } = resolveName(mapped);
@@ -207,6 +277,11 @@ function displayName(mapped) {
 }
 
 function clientDisplayName(mapped) {
+  const clientFirst = String(mapped.client_first_name ?? '').trim();
+  const clientLast = String(mapped.client_last_name ?? '').trim();
+  if (clientFirst || clientLast) {
+    return [clientFirst, clientLast].filter(Boolean).join(' ');
+  }
   if (mapped.client_name) return String(mapped.client_name);
   const resolved = resolveClientName(mapped);
   if (!resolved) return null;
@@ -359,7 +434,7 @@ async function selectSheet(idOrCode, sheetName) {
 }
 
 // --- MAP COLUMNS ------------------------------------------------------
-async function saveMapping(idOrCode, mapping, module, assignEmployeeId) {
+async function saveMapping(idOrCode, mapping, module, assignEmployeeId, rotaPeriodId) {
   const record = await findImport(idOrCode);
   if (!record) {
     const err = new Error('Import not found');
@@ -373,11 +448,13 @@ async function saveMapping(idOrCode, mapping, module, assignEmployeeId) {
     sets.push('module = ?');
     params.push(module);
   }
-  // `undefined` = leave as-is; an explicit value (including '') updates it so
-  // the carer can be cleared by re-saving the mapping with no selection.
   if (assignEmployeeId !== undefined) {
     sets.push('assign_employee_id = ?');
     params.push(assignEmployeeId || null);
+  }
+  if (rotaPeriodId !== undefined) {
+    sets.push('rota_period_id = ?');
+    params.push(rotaPeriodId || null);
   }
 
   await pool.query(
@@ -410,13 +487,24 @@ function nameKey(first, last) {
 
 // Preload all existing employees once so we can dedupe / link in-memory
 // instead of querying per row (essential for large roster sheets).
+// Cache keys: by employee_id, by name, and by login user_name / email.
 async function buildEmployeeCache(connection) {
   const [rows] = await connection.query(
-    `SELECT employee_id, first_name, last_name FROM employees`
+    `SELECT e.employee_id, e.first_name, e.last_name, e.email,
+            (SELECT u.email FROM users u
+              WHERE u.linked_employee_id = e.employee_id LIMIT 1) AS user_name
+       FROM employees e`
   );
   const cache = new Map();
   for (const r of rows) {
-    cache.set(nameKey(r.first_name, r.last_name), r.employee_id);
+    cache.set(`id:${String(r.employee_id).toLowerCase()}`, r.employee_id);
+    cache.set(`name:${nameKey(r.first_name, r.last_name)}`, r.employee_id);
+    if (r.user_name) {
+      cache.set(`user:${String(r.user_name).toLowerCase()}`, r.employee_id);
+    }
+    if (r.email) {
+      cache.set(`user:${String(r.email).toLowerCase()}`, r.employee_id);
+    }
   }
   return cache;
 }
@@ -436,21 +524,55 @@ const trimOrNull = (v) =>
   v != null && String(v).trim() !== '' ? String(v).trim() : null;
 
 // Resolve every employee field from a mapped row. Works whether the user
-// mapped columns to system fields (email, role, …) OR kept the original sheet
-// headers ("Email", "Job Role", …) — we fall back to header keyword matching.
+// mapped columns to system fields OR kept the original sheet headers.
 function collectEmployeeFields(mapped) {
+  const userName = trimOrNull(
+    getField(
+      mapped,
+      ['user_name', 'email'],
+      ['user name', 'username', 'user_name', 'login', 'login name', 'email', 'e-mail']
+    )
+  );
   return {
-    email: trimOrNull(getField(mapped, ['email'], ['email', 'e-mail', 'mail'])),
-    phone: trimOrNull(getField(mapped, ['phone'], ['phone', 'mobile', 'contact', 'tel'])),
-    ni_number: trimOrNull(
-      getField(mapped, ['ni_number'], ['ni number', 'ni_number', 'ni no', 'national insurance', 'nino'])
+    employee_id: trimOrNull(
+      getField(
+        mapped,
+        ['employee_id'],
+        ['employee id', 'employee_id', 'emp id', 'emp_id', 'staff id', 'staff_id']
+      )
     ),
+    employee_no: trimOrNull(
+      getField(
+        mapped,
+        ['employee_no'],
+        ['employee no', 'employee no.', 'employee_no', 'emp no', 'staff no']
+      )
+    ),
+    ni_number: trimOrNull(
+      getField(
+        mapped,
+        ['ni_number'],
+        [
+          'national insurance no.',
+          'national insurance no',
+          'national insurance number',
+          'ni number',
+          'ni no',
+          'nino',
+        ]
+      )
+    ),
+    ni_table: trimOrNull(
+      getField(mapped, ['ni_table'], ['ni table', 'ni_table', 'ni category', 'ni letter'])
+    ),
+    address: trimOrNull(
+      getField(mapped, ['address'], ['address', 'home address', 'postal address'])
+    ),
+    user_name: userName,
+    // Keep email alias so older login helpers still work (User Name stored as login id).
+    email: userName,
     role: trimOrNull(
       getField(mapped, ['role'], ['job role', 'job_role', 'role', 'position', 'designation', 'title'])
-    ),
-    department: trimOrNull(getField(mapped, ['department'], ['department', 'dept'])),
-    start_date: coerceDate(
-      getField(mapped, ['start_date'], ['start date', 'start_date', 'joined', 'join date', 'commence', 'date of join', 'doj'])
     ),
     hourly_rate: toMoneyOrNull(
       getField(mapped, ['hourly_rate'], ['hourly rate', 'hourly_rate', 'pay rate', 'wage', 'rate'])
@@ -459,31 +581,25 @@ function collectEmployeeFields(mapped) {
   };
 }
 
-// Create a login for an employee if a password (and email) were provided and no
-// login exists yet. Failures (e.g. duplicate email) never block the import.
+// Create a login for an employee if a password (and user name) were provided and no
+// login exists yet. Failures (e.g. duplicate user name) never block the import.
 async function maybeCreateLogin(connection, employeeId, first, last, f) {
-  if (!f.password || !f.email || f.password.length < 6) return;
-  // A login is identified by its email. If one already exists for this email we
-  // leave it untouched (idempotent re-imports). We intentionally do NOT skip
-  // just because the employee is already linked to some other account, so the
-  // sheet email always becomes a usable login.
+  if (!f.password || !f.user_name || f.password.length < 6) return;
   const [[existing]] = await connection.query(
     `SELECT id FROM users WHERE email = ? LIMIT 1`,
-    [f.email]
+    [f.user_name]
   );
   if (existing) return;
   try {
     await employeesService.createLoginTx(connection, {
-      name: `${first} ${last}`.trim() || f.email,
-      email: f.email,
+      name: `${first} ${last}`.trim() || f.user_name,
+      email: f.user_name,
       password: f.password,
       linkedEmployeeId: employeeId,
     });
   } catch (err) {
-    // Keep the employee even if the login couldn't be created, but surface why
-    // so import login failures are not silently lost.
     console.error(
-      `[import] could not create login for ${f.email} (${employeeId}): ${err.message}`
+      `[import] could not create login for ${f.user_name} (${employeeId}): ${err.message}`
     );
   }
 }
@@ -493,7 +609,19 @@ async function maybeCreateLogin(connection, employeeId, first, last, f) {
 async function enrichEmployee(connection, employeeId, first, last, f) {
   const sets = [];
   const params = [];
-  for (const col of ['email', 'phone', 'ni_number', 'role', 'department', 'start_date', 'hourly_rate']) {
+  if (first && first !== 'Unknown') {
+    sets.push('first_name = ?');
+    params.push(first);
+  }
+  if (last && last !== '-') {
+    sets.push('last_name = ?');
+    params.push(last);
+  }
+  if (f.user_name != null) {
+    sets.push('email = ?');
+    params.push(f.user_name);
+  }
+  for (const col of ['employee_no', 'ni_number', 'ni_table', 'address', 'role', 'hourly_rate']) {
     if (f[col] != null) {
       sets.push(`${col} = ?`);
       params.push(f[col]);
@@ -506,7 +634,37 @@ async function enrichEmployee(connection, employeeId, first, last, f) {
       params
     );
   }
-  await maybeCreateLogin(connection, employeeId, first, last, f);
+  // Sync login user name / password when provided.
+  if (f.user_name || f.password) {
+    const [[login]] = await connection.query(
+      `SELECT id FROM users WHERE linked_employee_id = ? LIMIT 1`,
+      [employeeId]
+    );
+    if (login) {
+      if (f.user_name) {
+        await connection
+          .query(`UPDATE users SET email = ?, name = ? WHERE id = ?`, [
+            f.user_name,
+            `${first} ${last}`.trim() || f.user_name,
+            login.id,
+          ])
+          .catch(() => {});
+      }
+      if (f.password && f.password.length >= 6) {
+        const hash = await bcrypt.hash(
+          f.password,
+          Number(process.env.BCRYPT_SALT_ROUNDS) || 10
+        );
+        await connection.query(`UPDATE users SET password_hash = ?, login_password = ? WHERE id = ?`, [
+          hash,
+          f.password,
+          login.id,
+        ]);
+      }
+    } else {
+      await maybeCreateLogin(connection, employeeId, first, last, f);
+    }
+  }
 }
 
 // Resolve an employee for a mapped row: reuse an existing match, otherwise
@@ -515,11 +673,72 @@ async function enrichEmployee(connection, employeeId, first, last, f) {
 async function findOrCreateEmployee(connection, cache, mapped, options = {}) {
   const enrich = options.enrich === true;
   const { first, last } = resolveName(mapped);
-  // No real name available -> cannot link or create meaningfully.
-  if (first === 'Unknown' && last === '-') return null;
-
-  const key = nameKey(first, last);
   const f = collectEmployeeFields(mapped);
+
+  // Prefer explicit Employee ID from the sheet when present.
+  if (f.employee_id) {
+    const idKey = `id:${f.employee_id.toLowerCase()}`;
+    if (cache.has(idKey)) {
+      const existingId = cache.get(idKey);
+      if (enrich) await enrichEmployee(connection, existingId, first, last, f);
+      return existingId;
+    }
+    // Insert with the provided Employee ID (if unused in DB).
+    const [[dup]] = await connection.query(
+      `SELECT employee_id FROM employees WHERE employee_id = ? LIMIT 1`,
+      [f.employee_id]
+    );
+    if (dup) {
+      cache.set(idKey, dup.employee_id);
+      if (enrich) await enrichEmployee(connection, dup.employee_id, first, last, f);
+      return dup.employee_id;
+    }
+
+    if (first === 'Unknown' && last === '-') {
+      // Still allow create when we have an ID + other fields.
+    }
+
+    await connection.query(
+      `INSERT INTO employees
+         (employee_id, employee_no, first_name, last_name, email,
+          ni_number, ni_table, address, role, hourly_rate, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        f.employee_id,
+        f.employee_no,
+        first === 'Unknown' ? (f.user_name || f.employee_id) : first,
+        last === '-' ? '-' : last,
+        f.user_name,
+        f.ni_number,
+        f.ni_table,
+        f.address,
+        f.role,
+        f.hourly_rate,
+      ]
+    );
+    const displayFirst = first === 'Unknown' ? (f.user_name || f.employee_id) : first;
+    const displayLast = last === '-' ? '-' : last;
+    cache.set(idKey, f.employee_id);
+    cache.set(`name:${nameKey(displayFirst, displayLast)}`, f.employee_id);
+    if (f.user_name) cache.set(`user:${f.user_name.toLowerCase()}`, f.employee_id);
+    await maybeCreateLogin(connection, f.employee_id, displayFirst, displayLast, f);
+    return f.employee_id;
+  }
+
+  // Match by user name next.
+  if (f.user_name) {
+    const userKey = `user:${f.user_name.toLowerCase()}`;
+    if (cache.has(userKey)) {
+      const existingId = cache.get(userKey);
+      if (enrich) await enrichEmployee(connection, existingId, first, last, f);
+      return existingId;
+    }
+  }
+
+  // No real name available -> cannot link or create meaningfully (unless user_name alone).
+  if (first === 'Unknown' && last === '-' && !f.user_name) return null;
+
+  const key = `name:${nameKey(first, last)}`;
 
   if (cache.has(key)) {
     const existingId = cache.get(key);
@@ -530,23 +749,25 @@ async function findOrCreateEmployee(connection, cache, mapped, options = {}) {
   const employeeId = await employeesService.generateEmployeeId(connection);
   await connection.query(
     `INSERT INTO employees
-       (employee_id, first_name, last_name, email, phone, ni_number,
-        role, department, start_date, hourly_rate, is_active)
+       (employee_id, employee_no, first_name, last_name, email,
+        ni_number, ni_table, address, role, hourly_rate, is_active)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
     [
       employeeId,
+      f.employee_no,
       first,
       last,
-      f.email,
-      f.phone,
+      f.user_name,
       f.ni_number,
+      f.ni_table,
+      f.address,
       f.role,
-      f.department,
-      f.start_date,
       f.hourly_rate,
     ]
   );
   cache.set(key, employeeId);
+  cache.set(`id:${employeeId.toLowerCase()}`, employeeId);
+  if (f.user_name) cache.set(`user:${f.user_name.toLowerCase()}`, employeeId);
   await maybeCreateLogin(connection, employeeId, first, last, f);
   return employeeId;
 }
@@ -571,11 +792,21 @@ async function generateClientId(connection) {
 
 async function buildClientCache(connection) {
   const [rows] = await connection.query(
-    `SELECT client_id, first_name, last_name FROM clients`
+    `SELECT client_id, first_name, last_name FROM clients WHERE is_active = 1`
   );
   const cache = new Map();
   for (const r of rows) {
-    cache.set(nameKey(r.first_name, r.last_name), r.client_id);
+    const key = nameKey(r.first_name, r.last_name);
+    if (!key || key === 'unknown -') continue;
+    if (cache.has(key) && cache.get(key) !== r.client_id) {
+      // Same name on multiple client records — prefer billing LCA id over auto CLI id.
+      const a = cache.get(key);
+      const b = r.client_id;
+      const pick = (id) => (String(id).startsWith('LCA') ? 0 : 1);
+      cache.set(key, pick(a) <= pick(b) ? a : b);
+    } else {
+      cache.set(key, r.client_id);
+    }
   }
   return cache;
 }
@@ -601,38 +832,195 @@ async function findOrCreateClient(connection, cache, mapped) {
 // --- PROCESS ----------------------------------------------------------
 // Writes the row into its target table. Employee creation/dedupe is handled
 // by the caller (findOrCreateEmployee), so this only receives a resolved id.
-async function insertForModule(connection, moduleType, mapped, importId, employeeId, clientId, carerNameOverride = null) {
+async function insertForModule(
+  connection,
+  moduleType,
+  mapped,
+  importId,
+  employeeId,
+  clientId,
+  rotaContext = null
+) {
   if (moduleType === 'visits') {
-    const startTime = coerceTime(getField(mapped, ['start_time', 'start'], ['start']));
-    const endTime = coerceTime(getField(mapped, ['end_time', 'end'], ['end']));
+    const carer = resolveName(mapped);
+    const client = resolveClientName(mapped);
+    const carerFirst =
+      carer.first !== 'Unknown' ? carer.first : trimOrNull(mapped.carer_first_name);
+    const carerLast = carer.last !== '-' ? carer.last : trimOrNull(mapped.carer_last_name);
+    const clientFirst = client && client.first !== 'Unknown' ? client.first : null;
+    const clientLast = client && client.last !== '-' ? client.last : null;
+    const carerFull =
+      displayName(mapped) ||
+      [carerFirst, carerLast].filter(Boolean).join(' ') ||
+      null;
+    const clientFull =
+      clientDisplayName(mapped) ||
+      [clientFirst, clientLast].filter(Boolean).join(' ') ||
+      null;
+
+    // Excel often sends Start/End as Date objects (1899 epoch). Always coerce
+    // to HH:MM:SS — never String(date), which overflows varchar columns.
+    const startRaw = getField(mapped, ['start_time', 'start'], ['start']);
+    const endRaw = getField(mapped, ['end_time', 'end'], ['end']);
+    let startTime = coerceTime(startRaw);
+    let endTime = coerceTime(endRaw);
+
+    // Explicit Minutes column from the rota sheet.
     let minutesVal = toNumberOrNull(getField(mapped, ['minutes'], ['minute']));
-    let hoursVal = toNumberOrNull(getField(mapped, ['hours'], ['hour']));
-    // The actual visit duration comes from start/end times. Trust those over
-    // any "hours" column in the sheet (which is often really minutes).
-    const calc = durationFromTimes(startTime, endTime);
-    if (calc) {
-      minutesVal = calc.minutes;
-      hoursVal = calc.hours;
+    if (minutesVal == null) {
+      for (const key of Object.keys(mapped)) {
+        if (key.toLowerCase().trim() === 'minutes') {
+          minutesVal = toNumberOrNull(mapped[key]);
+          break;
+        }
+      }
     }
+
+    // Call Time/HR = visit duration in hours.
+    let hoursVal = toNumberOrNull(
+      getField(mapped, ['hours', 'call_time'], ['call time', 'call_time'])
+    );
+    if (hoursVal == null) {
+      for (const key of Object.keys(mapped)) {
+        const k = key.toLowerCase().trim();
+        if (
+          k === 'hr' ||
+          k === 'hrs' ||
+          k === 'hours' ||
+          k === 'call time/hr' ||
+          k === 'call time / hr'
+        ) {
+          hoursVal = toNumberOrNull(mapped[key]);
+          break;
+        }
+      }
+    }
+
+    // Legacy sheets: End column may hold duration minutes instead of a clock time.
+    if (!endTime && minutesVal == null) {
+      const endAsMinutes = toNumberOrNull(endRaw);
+      if (endAsMinutes != null && endAsMinutes > 0 && endAsMinutes <= 24 * 60) {
+        minutesVal = Math.round(endAsMinutes);
+        if (startTime) {
+          const [sh, sm] = startTime.split(':').map(Number);
+          const total = (sh * 60 + (sm || 0) + minutesVal) % (24 * 60);
+          const eh = String(Math.floor(total / 60)).padStart(2, '0');
+          const em = String(total % 60).padStart(2, '0');
+          endTime = `${eh}:${em}:00`;
+        }
+      }
+    }
+
+    // Derive missing duration from explicit sheet values or start/end clocks.
+    if (minutesVal != null && hoursVal == null) {
+      hoursVal = Math.round((minutesVal / 60) * 100) / 100;
+    } else if (hoursVal != null && minutesVal == null) {
+      minutesVal = Math.round(hoursVal * 60);
+    } else if (minutesVal == null && hoursVal == null) {
+      const calc = durationFromTimes(startTime, endTime);
+      if (calc) {
+        minutesVal = calc.minutes;
+        hoursVal = calc.hours;
+      }
+    }
+
+    const periodVal =
+      trimOrNull(getField(mapped, ['week', 'week_label', 'period'], ['week', 'period'])) ||
+      rotaContext?.periodName ||
+      null;
+
+    const visitDate = coerceDate(getField(mapped, ['date', 'visit_date'], ['date']));
+    if (rotaContext && visitDate) {
+      const d = toYmd(visitDate);
+      const start = toYmd(rotaContext.periodStart);
+      const end = toYmd(rotaContext.periodEnd);
+      if (d < start || d > end) {
+        throw new Error(
+          `Date ${d} is outside ${rotaContext.periodName} (${start} to ${end})`
+        );
+      }
+    }
+
+    // Allow "Client Address" / "Postal Code" headers (do not exclude client-*).
+    const addressVal = trimOrNull(
+      getField(mapped, ['address', 'client_address'], ['address'], false)
+    );
+    const postalVal = trimOrNull(
+      getField(
+        mapped,
+        ['postal_code', 'postcode', 'post_code', 'zip', 'zip_code'],
+        ['postal', 'postcode', 'post code', 'zip'],
+        false
+      )
+    );
+
+    const newSnapshot = {
+      employee_id: employeeId,
+      carer_first_name: carerFirst || null,
+      carer_last_name: carerLast || null,
+      client_first_name: clientFirst,
+      client_last_name: clientLast,
+      address: addressVal,
+      postal_code: postalVal,
+      visit_date: visitDate,
+      week_label: periodVal,
+      start_time: startTime,
+      end_time: endTime,
+      minutes: minutesVal,
+      hours: hoursVal,
+    };
+
+    let changeStatus = null;
+    let changedFieldsJson = null;
+    if (rotaContext?.oldByKey?.size) {
+      const prev = rotaContext.oldByKey.get(visitMatchKey(newSnapshot));
+      if (prev) {
+        const diff = diffVisitFields(prev, newSnapshot);
+        changeStatus = diff.length ? 'modified' : 'unchanged';
+        changedFieldsJson = diff.length ? JSON.stringify(diff) : null;
+      } else {
+        changeStatus = 'added';
+      }
+    }
+
     await connection.query(
       `INSERT INTO care_visits
-         (import_id, employee_id, carer_name, client_id, client_name,
-          visit_date, week_label, start_time, end_time, minutes, hours)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (import_id, rota_period_id, employee_id, carer_name, carer_first_name, carer_last_name,
+          client_id, client_name, client_first_name, client_last_name, address, postal_code,
+          visit_date, week_label, start_time, end_time, minutes, hours,
+          is_active, change_status, changed_fields)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       [
         importId,
+        rotaContext?.rotaPeriodId ?? null,
         employeeId,
-        carerNameOverride || displayName(mapped),
+        carerFull,
+        carerFirst || null,
+        carerLast || null,
         clientId,
-        clientDisplayName(mapped),
-        coerceDate(getField(mapped, ['date', 'visit_date'], ['date'])),
-        getField(mapped, ['week', 'week_label'], ['week']),
+        clientFull,
+        clientFirst,
+        clientLast,
+        addressVal,
+        postalVal,
+        visitDate,
+        periodVal,
         startTime,
         endTime,
         minutesVal,
         hoursVal,
+        changeStatus,
+        changedFieldsJson,
       ]
     );
+  } else if (
+    moduleType === 'clients' ||
+    moduleType === 'private_clients' ||
+    moduleType === 'private_visits' ||
+    moduleType === 'payroll_period' ||
+    moduleType === 'payroll'
+  ) {
+    // Handled in process loop (payroll → payroll_period_rows).
   } else if (moduleType === 'attendance') {
     // Upsert on (employee_id, date) so multiple shifts on the same day or a
     // re-import won't violate the UNIQUE key.
@@ -701,26 +1089,6 @@ async function process(idOrCode) {
   const mapping = JSON.parse(record.column_mapping);
   const moduleType = record.module || 'custom';
 
-  // Rota imports may be pinned to one carer: every visit row is linked to them
-  // (and stamped with their name) regardless of any carer column in the sheet.
-  let assignedCarer = null;
-  if (moduleType === 'visits' && record.assign_employee_id) {
-    const [[emp]] = await pool.query(
-      `SELECT employee_id, first_name, last_name
-         FROM employees WHERE employee_id = ? LIMIT 1`,
-      [record.assign_employee_id]
-    );
-    if (!emp) {
-      const err = new Error('Assigned carer no longer exists');
-      err.statusCode = 400;
-      throw err;
-    }
-    assignedCarer = {
-      id: emp.employee_id,
-      name: `${emp.first_name ?? ''} ${emp.last_name ?? ''}`.trim(),
-    };
-  }
-
   const workbook = XLSX.readFile(record.stored_path, { cellDates: true });
   const sheetName = record.sheet_name || workbook.SheetNames[0];
   const ws = workbook.Sheets[sheetName];
@@ -735,10 +1103,55 @@ async function process(idOrCode) {
   let imported = 0;
   let failed = 0;
   let employeesCreated = 0;
+  let changesSummary = { added: 0, modified: 0, unchanged: 0, removed: 0 };
 
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
+
+    let rotaContext = null;
+    if (moduleType === 'visits') {
+      if (!record.rota_period_id) {
+        const err = new Error('Select a rota period before processing this import');
+        err.statusCode = 400;
+        throw err;
+      }
+      const rotaPeriod = await rotaPeriodsService.findById(record.rota_period_id);
+      if (!rotaPeriod) {
+        const err = new Error('Selected rota period not found');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const [[{ cnt }]] = await connection.query(
+        `SELECT COUNT(*) AS cnt FROM care_visits WHERE import_id = ?`,
+        [record.id]
+      );
+      const oldByKey = new Map();
+      if (Number(cnt) === 0) {
+        const [oldActive] = await connection.query(
+          `SELECT * FROM care_visits WHERE rota_period_id = ? AND is_active = 1`,
+          [record.rota_period_id]
+        );
+        for (const r of oldActive) {
+          oldByKey.set(visitMatchKey(r), r);
+        }
+        changesSummary.removed = oldActive.length;
+        await connection.query(
+          `UPDATE care_visits
+              SET is_active = 0, change_status = 'removed'
+            WHERE rota_period_id = ? AND is_active = 1`,
+          [record.rota_period_id]
+        );
+      }
+      rotaContext = {
+        rotaPeriodId: rotaPeriod.id,
+        periodName: rotaPeriod.name,
+        periodStart: rotaPeriod.start_date,
+        periodEnd: rotaPeriod.end_date,
+        oldByKey,
+      };
+    }
 
     // Allow re-processing by clearing prior rows for this import.
     await connection.query(`DELETE FROM import_rows WHERE import_id = ?`, [
@@ -751,7 +1164,13 @@ async function process(idOrCode) {
     await connection.query(`DELETE FROM payroll_records WHERE import_id = ?`, [
       record.id,
     ]);
+    await connection.query(`DELETE FROM payroll_period_rows WHERE import_id = ?`, [
+      record.id,
+    ]);
     await connection.query(`DELETE FROM care_visits WHERE import_id = ?`, [
+      record.id,
+    ]);
+    await connection.query(`DELETE FROM private_care_visits WHERE import_id = ?`, [
       record.id,
     ]);
 
@@ -776,25 +1195,72 @@ async function process(idOrCode) {
             connection,
             mapped.employee_name || mapped.name || null
           );
-        } else if (moduleType === 'visits' && assignedCarer) {
-          // Pinned rota import: force every row onto the chosen carer.
-          employeeId = assignedCarer.id;
+        } else if (moduleType === 'clients') {
+          await clientsService.upsertFromImport(connection, mapped);
+        } else if (moduleType === 'private_clients') {
+          await privateClientsService.upsertFromImport(connection, mapped);
+        } else if (moduleType === 'private_visits') {
+          await privateVisitsService.insertFromImport(connection, record.id, mapped, {
+            getField,
+            coerceDate,
+            coerceTime,
+            durationFromTimes,
+            toNumberOrNull,
+          });
+        } else if (moduleType === 'payroll_period' || moduleType === 'payroll') {
+          // Prefer sheet Employee ID; fall back to name match / create.
+          const sheetEmpId = trimOrNull(
+            getField(
+              mapped,
+              ['employee_id'],
+              ['employee id', 'employee_id', 'emp id', 'emp_id', 'staff id', 'staff_id']
+            )
+          );
+          if (sheetEmpId) mapped.employee_id = sheetEmpId;
+          // Map "Employee" column into employee_name for findOrCreate
+          if (!mapped.employee_name && (mapped.employee || mapped.Employee)) {
+            mapped.employee_name = mapped.employee || mapped.Employee;
+          }
+          employeeId = await findOrCreateEmployee(connection, employeeCache, mapped, {
+            enrich: false,
+          });
+          if (employeeId) mapped.employee_id = employeeId;
+          await payrollPeriodService.insertFromImport(connection, record.id, mapped, {
+            coerceDate,
+            toNumberOrNull,
+          });
+        } else if (moduleType === 'visits') {
+          // Rota sheets carry Employee ID per row — split visits across carers.
+          const sheetEmpId = trimOrNull(
+            getField(
+              mapped,
+              ['employee_id'],
+              ['employee id', 'employee_id', 'emp id', 'emp_id', 'staff id', 'staff_id']
+            )
+          );
+          if (!sheetEmpId) {
+            throw new Error(
+              'No Employee ID — map the Employee ID column so each rota row goes to the right carer.'
+            );
+          }
+          // Ensure mapped.employee_id is set for findOrCreateEmployee.
+          mapped.employee_id = sheetEmpId;
+          employeeId = await findOrCreateEmployee(connection, employeeCache, mapped, {
+            enrich: false,
+          });
+          if (!employeeId) {
+            throw new Error(`Could not resolve employee for Employee ID "${sheetEmpId}".`);
+          }
           clientId = await findOrCreateClient(connection, clientCache, mapped);
         } else {
-          // attendance / payroll / employees / visits: reuse or create the carer.
+          // attendance / payroll / employees: reuse or create the carer.
           employeeId = await findOrCreateEmployee(connection, employeeCache, mapped, {
             enrich: moduleType === 'employees',
           });
-          // The Employees module's whole purpose is to create a person, so a
-          // row that yields no employee is a real failure (not a silent skip).
           if (moduleType === 'employees' && !employeeId) {
             throw new Error(
-              'No name found — map a column to Employee Name (or First name / Last name).'
+              'No employee found — map columns to Employee ID, First Name / Last Name, or User Name.'
             );
-          }
-          // Visits also link/create the client being cared for.
-          if (moduleType === 'visits') {
-            clientId = await findOrCreateClient(connection, clientCache, mapped);
           }
         }
 
@@ -805,7 +1271,7 @@ async function process(idOrCode) {
           record.id,
           employeeId,
           clientId,
-          assignedCarer ? assignedCarer.name : null
+          rotaContext
         );
         imported += 1;
       } catch (rowErr) {
@@ -832,6 +1298,21 @@ async function process(idOrCode) {
 
     employeesCreated = employeeCache.size - employeesBefore;
 
+    if (rotaContext) {
+      const [cs] = await connection.query(
+        `SELECT change_status, COUNT(*) AS cnt
+           FROM care_visits
+          WHERE import_id = ? AND is_active = 1
+          GROUP BY change_status`,
+        [record.id]
+      );
+      for (const r of cs) {
+        if (r.change_status === 'added') changesSummary.added = r.cnt;
+        if (r.change_status === 'modified') changesSummary.modified = r.cnt;
+        if (r.change_status === 'unchanged') changesSummary.unchanged = r.cnt;
+      }
+    }
+
     await connection.query(
       `UPDATE sheet_imports
           SET total_rows = ?, imported_rows = ?, failed_rows = ?, status = 'done'
@@ -851,8 +1332,23 @@ async function process(idOrCode) {
     connection.release();
   }
 
+  let attendanceSync = null;
+  if (moduleType === 'visits' && record.rota_period_id && imported > 0) {
+    try {
+      attendanceSync = await attendanceService.syncAfterRotaImport(record.rota_period_id);
+    } catch (syncErr) {
+      // Import succeeded; attendance sync is best-effort.
+      attendanceSync = { error: syncErr.message };
+    }
+  }
+
   const finalRecord = await findImport(record.id);
-  return { ...finalRecord, employees_created: employeesCreated };
+  return {
+    ...finalRecord,
+    employees_created: employeesCreated,
+    changes: changesSummary,
+    attendance_sync: attendanceSync,
+  };
 }
 
 // --- LIST / DETAIL / ROWS / DELETE -----------------------------------

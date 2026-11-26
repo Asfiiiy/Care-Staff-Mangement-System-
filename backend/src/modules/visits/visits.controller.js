@@ -19,7 +19,7 @@ async function list(req, res) {
 
 async function stats(req, res) {
   try {
-    const result = await visitsService.stats();
+    const result = await visitsService.stats(req.query);
     return success(res, result, 'Visit stats retrieved successfully');
   } catch (err) {
     logger.error('Visit stats failed:', err.message);
@@ -27,27 +27,82 @@ async function stats(req, res) {
   }
 }
 
+async function periods(req, res) {
+  try {
+    const result = await visitsService.listPeriods();
+    return success(res, result, 'Visit periods retrieved successfully');
+  } catch (err) {
+    logger.error('Visit periods failed:', err.message);
+    return error(res, err.message || 'Failed to retrieve visit periods', err.statusCode || 500);
+  }
+}
+
 // The logged-in carer's own visits (no special permission required).
+// Always scoped to the current admin-assigned period (never previous periods).
 async function mine(req, res) {
   try {
     const me = await authService.me(req.user.id);
     if (!me.linked_employee_id) {
       return success(
         res,
-        { rows: [], linked: false },
+        { rows: [], linked: false, total: 0, page: 1, pageSize: 50, totalPages: 1, totalHours: 0 },
         'This login is not linked to a carer record'
       );
     }
-    const rows = await visitsService.listForCarer({
+    const current = await visitsService.resolveCurrentPeriodForCarer(me.linked_employee_id);
+    if (!current?.id) {
+      return success(
+        res,
+        {
+          rows: [],
+          linked: true,
+          carer_name: me.carer_name,
+          total: 0,
+          page: 1,
+          pageSize: Number(req.query.pageSize) || 50,
+          totalPages: 1,
+          totalHours: 0,
+          period: null,
+        },
+        'No current period assigned'
+      );
+    }
+    const result = await visitsService.listForCarer({
       employeeId: me.linked_employee_id,
       date: req.query.date,
       from: req.query.from,
       to: req.query.to,
+      rotaPeriodId: current.id,
+      page: req.query.page,
+      pageSize: req.query.pageSize,
     });
-    return success(res, { rows, linked: true, carer_name: me.carer_name }, 'My visits retrieved');
+    return success(
+      res,
+      { ...result, linked: true, carer_name: me.carer_name, period: current },
+      'My visits retrieved'
+    );
   } catch (err) {
     logger.error('My visits failed:', err.message);
     return error(res, err.message || 'Failed to retrieve your visits', err.statusCode || 500);
+  }
+}
+
+async function myPeriods(req, res) {
+  try {
+    const me = await authService.me(req.user.id);
+    if (!me.linked_employee_id) {
+      return success(res, { periods: [], current: null }, 'No linked carer');
+    }
+    const current = await visitsService.resolveCurrentPeriodForCarer(me.linked_employee_id);
+    // Employees only see the current assigned period — never previous ones.
+    return success(
+      res,
+      { periods: current ? [current] : [], current },
+      'My rota periods retrieved'
+    );
+  } catch (err) {
+    logger.error('My visit periods failed:', err.message);
+    return error(res, err.message || 'Failed to retrieve periods', err.statusCode || 500);
   }
 }
 
@@ -124,4 +179,45 @@ async function bulkRemove(req, res) {
   }
 }
 
-module.exports = { list, stats, mine, setStatus, create, update, remove, bulkRemove };
+/** PDF export for selected period (+ optional employee filter).
+ *  Multiple staff → ZIP of one PDF per employee.
+ */
+async function exportPdf(req, res) {
+  try {
+    const { sendPdf } = require('../../utils/pdf');
+    const { sendZip } = require('../../utils/zip');
+    const body = req.body || {};
+    const query = req.query || {};
+    const rotaPeriodId = body.rotaPeriodId ?? body.rota_period_id ?? query.rotaPeriodId;
+    let employeeIds =
+      body.employeeIds ?? body.employee_ids ?? query.employeeIds ?? query.employeeId;
+    if (typeof employeeIds === 'string') {
+      employeeIds = employeeIds
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    const result = await visitsService.exportPdf({ rotaPeriodId, employeeIds });
+    if (result.contentType === 'application/zip') {
+      return sendZip(res, result.buffer, result.filename);
+    }
+    return sendPdf(res, result.buffer, result.filename);
+  } catch (err) {
+    logger.error('Rota PDF export failed:', err.message);
+    return error(res, err.message || 'Failed to export rota PDF', err.statusCode || 500);
+  }
+}
+
+module.exports = {
+  list,
+  stats,
+  periods,
+  mine,
+  myPeriods,
+  setStatus,
+  create,
+  update,
+  remove,
+  bulkRemove,
+  exportPdf,
+};

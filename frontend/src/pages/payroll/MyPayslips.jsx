@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Loader2, FileText, Wallet } from 'lucide-react';
+import { Download, Eye, Loader2, Wallet } from 'lucide-react';
 import Badge from '../../components/ui/Badge';
+import Button from '../../components/ui/Button';
 import api from '../../api/axios';
+import { downloadPdfFromApi } from '../../utils/downloadZip';
+import { useAuthStore } from '../../store/authStore';
 
 const money = (n) =>
   `£${Number(n || 0).toLocaleString(undefined, {
@@ -22,10 +25,12 @@ const SLIP_VARIANT = { draft: 'default', approved: 'info', paid: 'success' };
 
 export default function MyPayslips() {
   const navigate = useNavigate();
+  const user = useAuthStore((s) => s.user);
   const [rows, setRows] = useState([]);
   const [linked, setLinked] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [downloadingId, setDownloadingId] = useState(null);
 
   useEffect(() => {
     (async () => {
@@ -42,12 +47,28 @@ export default function MyPayslips() {
     })();
   }, []);
 
+  async function downloadSlip(id, payslipNo) {
+    setDownloadingId(id);
+    setError('');
+    try {
+      const name = payslipNo
+        ? `${String(payslipNo).replace(/[^\w.\-]+/g, '_')}.pdf`
+        : `payslip_${id}.pdf`;
+      await downloadPdfFromApi(`/payroll/mine/${id}/pdf`, name);
+    } catch (err) {
+      setError(err.response?.data?.message || err.message || 'Failed to download PDF.');
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-semibold text-slate-800">My Payslips</h1>
+        <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">Payroll</h1>
         <p className="text-sm text-slate-500">
-          Your payslips, calculated from the visits you completed.
+          {user?.name ? `${user.name} · ` : ''}
+          Your payslips prepared by admin. View or download only — you cannot edit or delete them.
         </p>
       </div>
 
@@ -57,7 +78,7 @@ export default function MyPayslips() {
 
       {!linked ? (
         <div className="card p-10 text-center text-sm text-slate-400">
-          Your login isn't linked to a carer record yet, so there are no payslips to show.
+          Your login isn&apos;t linked to a carer record yet, so there are no payslips to show.
         </div>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-100 bg-white shadow-card">
@@ -70,7 +91,7 @@ export default function MyPayslips() {
                 <th className="px-4 py-3 text-right">Gross</th>
                 <th className="px-4 py-3 text-right">Net Pay</th>
                 <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3"></th>
+                <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -84,7 +105,7 @@ export default function MyPayslips() {
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
                     <Wallet className="mx-auto mb-2 h-6 w-6 text-slate-300" />
-                    No payslips yet.
+                    No payslips yet. They will appear here after admin generates payroll.
                   </td>
                 </tr>
               ) : (
@@ -105,12 +126,25 @@ export default function MyPayslips() {
                       <Badge variant={SLIP_VARIANT[s.status] || 'default'}>{s.status}</Badge>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => navigate(`/my-payslips/${s.id}`)}
-                        className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-                      >
-                        <FileText className="h-4 w-4" /> View
-                      </button>
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/my-payslips/${s.id}`)}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          View
+                        </button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={downloadingId === s.id}
+                          onClick={() => downloadSlip(s.id, s.payslip_no)}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          PDF
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))

@@ -3,6 +3,7 @@ import { Loader2, Search, Users, X } from 'lucide-react';
 import Input from '../../components/ui/Input';
 import api from '../../api/axios';
 import { usePermission } from '../../hooks/usePermission';
+import { sortByName } from '../../utils/sortByName';
 
 function ymd(d) {
   const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -67,7 +68,9 @@ export default function Attendance() {
   const [selected, setSelected] = useState(() => new Set());
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  // false = follow the rota's own date span; true = a manual filter/preset is applied.
+  const [rotaPeriodId, setRotaPeriodId] = useState('');
+  const [periods, setPeriods] = useState([]);
+  // false = follow the rota period calendar; true = a manual filter/preset is applied.
   const [filterTouched, setFilterTouched] = useState(false);
 
   const [grid, setGrid] = useState(null);
@@ -81,17 +84,27 @@ export default function Attendance() {
       .get('/employees', { params: { attendance: 1 } })
       .then(({ data }) => {
         const emp = data?.data ?? data ?? [];
-        setEmployees(Array.isArray(emp) ? emp : emp.rows ?? []);
+        setEmployees(sortByName(Array.isArray(emp) ? emp : emp.rows ?? []));
+      })
+      .catch(() => {});
+    Promise.all([api.get('/rota-periods'), api.get('/rota-periods/current')])
+      .then(([allRes, curRes]) => {
+        const list = allRes.data?.data ?? allRes.data ?? [];
+        setPeriods(Array.isArray(list) ? list : []);
+        const cur = curRes.data?.data ?? curRes.data;
+        if (cur?.id) setRotaPeriodId(String(cur.id));
       })
       .catch(() => {});
   }, []);
 
   const filteredEmployees = useMemo(() => {
     const q = staffSearch.trim().toLowerCase();
-    if (!q) return employees;
-    return employees.filter((e) =>
-      `${e.first_name ?? ''} ${e.last_name ?? ''}`.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? employees
+      : employees.filter((e) =>
+          `${e.first_name ?? ''} ${e.last_name ?? ''}`.toLowerCase().includes(q)
+        );
+    return sortByName(list);
   }, [employees, staffSearch]);
 
   function toggleStaff(id) {
@@ -105,10 +118,17 @@ export default function Attendance() {
 
   const selectedKey = [...selected].join(',');
 
-  // When no manual filter is set, follow the rota's own date span for the
-  // selected staff. Re-runs whenever the staff selection changes.
+  // When no manual date filter, use the selected rota period's calendar dates.
   useEffect(() => {
     if (filterTouched) return undefined;
+    if (rotaPeriodId) {
+      const p = periods.find((x) => String(x.id) === String(rotaPeriodId));
+      if (p) {
+        setFrom(String(p.start_date).slice(0, 10));
+        setTo(String(p.end_date).slice(0, 10));
+        return undefined;
+      }
+    }
     if (!selectedKey) {
       setFrom('');
       setTo('');
@@ -116,7 +136,9 @@ export default function Attendance() {
     }
     let cancelled = false;
     api
-      .get('/attendance/rota-range', { params: { employeeIds: selectedKey } })
+      .get('/attendance/rota-range', {
+        params: { employeeIds: selectedKey, rotaPeriodId: rotaPeriodId || undefined },
+      })
       .then(({ data }) => {
         if (cancelled) return;
         const r = data?.data ?? data ?? {};
@@ -127,7 +149,7 @@ export default function Attendance() {
     return () => {
       cancelled = true;
     };
-  }, [selectedKey, filterTouched]);
+  }, [selectedKey, filterTouched, rotaPeriodId, periods]);
 
   // Auto-build the sheet from the rota whenever staff or the date range change.
   const refresh = useCallback(async () => {
@@ -142,6 +164,7 @@ export default function Attendance() {
         employeeIds: selectedKey,
         from,
         to,
+        rotaPeriodId: rotaPeriodId ? Number(rotaPeriodId) : undefined,
       });
       setGrid(data?.data ?? data);
     } catch (err) {
@@ -149,7 +172,7 @@ export default function Attendance() {
     } finally {
       setGenerating(false);
     }
-  }, [selectedKey, from, to]);
+  }, [selectedKey, from, to, rotaPeriodId]);
 
   useEffect(() => {
     if (!selectedKey || !from || !to) {
@@ -158,7 +181,7 @@ export default function Attendance() {
     }
     const id = setTimeout(refresh, 350); // debounce rapid changes
     return () => clearTimeout(id);
-  }, [refresh, selectedKey, from, to]);
+  }, [refresh, selectedKey, from, to, rotaPeriodId]);
 
   function applyPreset(key) {
     const r = presetRange(key);
@@ -215,14 +238,36 @@ export default function Attendance() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-semibold text-slate-800">Attendance</h1>
+        <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">Attendance</h1>
         <p className="text-sm text-slate-500">
-          Auto-build an attendance sheet from the rota for selected staff — days with
-          visits are marked Present, days without are Absent. Click any cell to override.
+          Built from the active rota for the selected period. Days with visits = Present,
+          days without = Absent (matched by Employee ID). Only staff added on the Employees
+          tab are included. Re-uploading a rota sheet updates attendance automatically.
         </p>
       </div>
 
       <div className="card space-y-4 p-5">
+        <div className="grid gap-4 md:grid-cols-3">
+          <div>
+            <label className="mb-1 block text-sm font-medium text-slate-700">Rota period</label>
+            <select
+              value={rotaPeriodId}
+              onChange={(e) => {
+                setFilterTouched(false);
+                setRotaPeriodId(e.target.value);
+              }}
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+            >
+              <option value="">Select period…</option>
+              {periods.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({String(p.start_date).slice(0, 10)} – {String(p.end_date).slice(0, 10)})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         <div className="grid gap-4 md:grid-cols-2">
           {/* Staff picker */}
           <div>
@@ -324,8 +369,8 @@ export default function Attendance() {
               {generating
                 ? 'Building sheet from the rota…'
                 : filterTouched
-                ? 'Filtered view. Clear filters to show the full rota span.'
-                : 'Showing the full rota date span. Present / Absent fill in automatically — click a cell for Holiday / Sick / Off.'}
+                ? 'Filtered view. Clear filters to show the full period span.'
+                : 'Showing the full rota period. Present / Absent fill in automatically — click a cell for Holiday / Sick / Off.'}
             </p>
           </div>
         </div>
@@ -347,7 +392,8 @@ export default function Attendance() {
             {canEdit && <span className="text-slate-400">· click a cell to change</span>}
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-slate-100 bg-white shadow-card">
+          {/* Desktop matrix */}
+          <div className="hidden overflow-x-auto rounded-xl border border-slate-100 bg-white shadow-card md:block">
             <table className="min-w-full border-collapse text-sm">
               <thead className="bg-slate-50">
                 <tr>
@@ -382,7 +428,7 @@ export default function Attendance() {
                             type="button"
                             onClick={() => cycleCell(s.employee_id, d.date)}
                             disabled={!canEdit || savingCell === key}
-                            className={`min-w-[2.5rem] rounded px-2 py-1 text-xs font-semibold transition-colors ${
+                            className={`min-h-[44px] min-w-[44px] rounded px-2 py-1 text-xs font-semibold transition-colors ${
                               meta ? meta.cls : 'bg-slate-50 text-slate-300 hover:bg-slate-100'
                             } ${canEdit ? 'cursor-pointer' : 'cursor-default'}`}
                             title={meta ? meta.title : 'Not set — click to mark'}
@@ -413,6 +459,46 @@ export default function Attendance() {
                 ))}
               </tfoot>
             </table>
+          </div>
+
+          {/* Mobile: one card per staff member */}
+          <div className="space-y-4 md:hidden">
+            {grid.staff.map((s) => (
+              <div key={s.employee_id} className="card overflow-hidden">
+                <div className="border-b border-slate-100 bg-slate-50 px-3 py-2 font-semibold text-slate-800">
+                  {s.name}
+                </div>
+                <ul className="divide-y divide-slate-100">
+                  {grid.dates.map((d) => {
+                    const st = grid.cells[s.employee_id]?.[d.date] || '';
+                    const meta = STATUS_META[st];
+                    const key = `${s.employee_id}|${d.date}`;
+                    return (
+                      <li
+                        key={d.date}
+                        className="flex items-center justify-between gap-2 px-3 py-2"
+                      >
+                        <span className="text-sm text-slate-700">
+                          {fmtDay(d.date)}{' '}
+                          <span className="text-slate-400">({d.day})</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => cycleCell(s.employee_id, d.date)}
+                          disabled={!canEdit || savingCell === key}
+                          className={`min-h-[44px] min-w-[44px] rounded px-3 py-2 text-sm font-semibold transition-colors ${
+                            meta ? meta.cls : 'bg-slate-50 text-slate-300 hover:bg-slate-100'
+                          } ${canEdit ? 'cursor-pointer' : 'cursor-default'}`}
+                          title={meta ? meta.title : 'Not set — tap to change'}
+                        >
+                          {savingCell === key ? '…' : meta ? meta.label : '–'}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
           </div>
         </div>
       )}

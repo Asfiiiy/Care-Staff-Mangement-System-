@@ -1,0 +1,63 @@
+-- P C Rota (private care visits) + P Invoices — linked only to private_clients.
+
+CREATE TABLE IF NOT EXISTS private_care_visits (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  import_id INT NULL,
+  private_client_id VARCHAR(50) NULL,
+  sheet_client_id VARCHAR(50) NULL,
+  employee_id VARCHAR(50) NULL,
+  carer_first_name VARCHAR(100) NULL,
+  carer_last_name VARCHAR(100) NULL,
+  carer_name VARCHAR(200) NULL,
+  client_first_name VARCHAR(100) NULL,
+  client_last_name VARCHAR(100) NULL,
+  client_name VARCHAR(200) NULL,
+  visit_date DATE NULL,
+  planned_start_time TIME NULL,
+  planned_end_time TIME NULL,
+  actual_start_time TIME NULL,
+  actual_end_time TIME NULL,
+  start_time TIME NULL,
+  end_time TIME NULL,
+  minutes INT NULL,
+  hours DECIMAL(8,2) NULL,
+  confirmed TINYINT(1) NULL DEFAULT 0,
+  cancelled TINYINT(1) NULL DEFAULT 0,
+  status VARCHAR(30) NOT NULL DEFAULT 'scheduled',
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_pcv_client (private_client_id),
+  KEY idx_pcv_date (visit_date),
+  KEY idx_pcv_active (is_active),
+  KEY idx_pcv_import (import_id),
+  CONSTRAINT fk_pcv_private_client FOREIGN KEY (private_client_id)
+    REFERENCES private_clients (private_client_id) ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS private_invoices (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  invoice_no VARCHAR(30) NOT NULL,
+  invoice_date DATE NULL,
+  private_client_id VARCHAR(50) NOT NULL,
+  period_name VARCHAR(120) NULL,
+  period_start DATE NULL,
+  period_end DATE NULL,
+  description TEXT NULL,
+  due_date_text VARCHAR(120) NULL,
+  total_hours DECIMAL(10,2) NOT NULL DEFAULT 0,
+  our_rate DECIMAL(8,2) NOT NULL DEFAULT 0,
+  amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+  status ENUM('draft','sent') NOT NULL DEFAULT 'draft',
+  sent_at TIMESTAMP NULL,
+  sent_to VARCHAR(255) NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_private_invoice_no (invoice_no),
+  KEY idx_pi_client (private_client_id),
+  KEY idx_pi_period (period_start, period_end),
+  CONSTRAINT fk_pi_private_client FOREIGN KEY (private_client_id)
+    REFERENCES private_clients (private_client_id) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -19,11 +19,23 @@ body {
   font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica,
     Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
 }
 
 @layer components {
   .card {
     @apply rounded-xl bg-white shadow-card border border-slate-100;
+  }
+}
+
+@layer utilities {
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
   }
 }
 
@@ -49,6 +61,136 @@ body {
     print-color-adjust: exact !important;
   }
   @page {
-    margin: 12mm;
+    margin: 8mm;
+    size: A4 portrait;
+  }
+  html,
+  body,
+  #root {
+    height: 281mm !important;
+    min-height: 0 !important;
+    max-height: 281mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+    overflow: hidden !important;
+  }
+  /* Payslips can be taller than one fixed sheet — allow content to print */
+  html:has(.payslip-print-root),
+  body:has(.payslip-print-root),
+  body:has(.payslip-print-root) #root {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  .min-h-screen,
+  .h-screen,
+  .invoice-print-page,
+  .invoice-print-target {
+    min-height: 0 !important;
+    height: 281mm !important;
+    max-height: 281mm !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body:has(.payslip-print-root) .min-h-screen {
+    height: auto !important;
+    max-height: none !important;
+  }
+
+  /* Print only the document root — avoids blank pages from app chrome.
+     Invoices use .invoice-print-root; payslips use .payslip-print-root. */
+  body * {
+    visibility: hidden;
+  }
+  .invoice-print-root,
+  .invoice-print-root *,
+  .payslip-print-root,
+  .payslip-print-root * {
+    visibility: visible;
+  }
+  .invoice-print-root,
+  .payslip-print-root {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+    box-sizing: border-box;
+  }
+  .invoice-print-root {
+    height: 281mm !important;
+  }
+  .payslip-print-root {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  /* Full-page invoice: header top, table/payment middle, footer bottom */
+  .invoice-sheet {
+    display: flex !important;
+    flex-direction: column !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: 281mm !important;
+    min-height: 281mm !important;
+    max-height: 281mm !important;
+    border-color: #7dd3e8 !important;
+    padding: 10px !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+  }
+
+  .invoice-sheet-top {
+    flex-shrink: 0 !important;
+    margin-bottom: 14px !important;
+  }
+
+  .invoice-sheet-middle {
+    flex: 1 1 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: center !important;
+    padding-top: 10px !important;
+  }
+
+  .invoice-before-table-gap {
+    height: 18px !important;
+    flex-shrink: 0 !important;
+  }
+
+  .invoice-before-payment-gap {
+    height: 22px !important;
+    flex-shrink: 0 !important;
+  }
+
+  .invoice-header,
+  .invoice-meta,
+  .invoice-table,
+  .invoice-payment {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .invoice-footer-wrap {
+    flex-shrink: 0 !important;
+    margin-top: 0 !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .invoice-payment {
+    margin-top: 0 !important;
+  }
+
+  .invoice-meta td,
+  .invoice-table td {
+    background: #fff !important;
   }
 }

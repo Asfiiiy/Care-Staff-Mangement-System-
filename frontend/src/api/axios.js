@@ -23,15 +23,30 @@ const baseURL = resolveBaseURL();
 
 const api = axios.create({
   baseURL,
-  headers: { 'Content-Type': 'application/json' },
 });
 
 // Attach the access token (from local or session storage) to every request.
+// For FormData, never force Content-Type — the browser must set multipart + boundary.
 api.interceptors.request.use((config) => {
   const token = getStoredAccessToken();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+
+  const isFormData =
+    typeof FormData !== 'undefined' && config.data instanceof FormData;
+  if (isFormData) {
+    if (config.headers && typeof config.headers.delete === 'function') {
+      config.headers.delete('Content-Type');
+    } else if (config.headers) {
+      delete config.headers['Content-Type'];
+      delete config.headers['content-type'];
+    }
+  } else if (!config.headers?.['Content-Type'] && !config.headers?.['content-type']) {
+    config.headers = config.headers || {};
+    config.headers['Content-Type'] = 'application/json';
+  }
+
   return config;
 });
 
@@ -42,9 +57,11 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
     const status = error.response?.status;
-    const isAuthEndpoint = originalRequest?.url?.includes('/auth/');
+    const url = originalRequest?.url || '';
+    const skipRefresh =
+      url.includes('/auth/login') || url.includes('/auth/refresh');
 
-    if (status !== 401 || isAuthEndpoint) {
+    if (status !== 401 || skipRefresh) {
       return Promise.reject(error);
     }
 

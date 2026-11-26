@@ -6,6 +6,7 @@ import Badge from '../../components/ui/Badge';
 import Modal from '../../components/ui/Modal';
 import api from '../../api/axios';
 import { useAuthStore } from '../../store/authStore';
+import { sortByName } from '../../utils/sortByName';
 
 const EMPTY = {
   name: '',
@@ -47,7 +48,7 @@ export default function UsersList() {
       setUsers(usersRes?.data ?? usersRes ?? []);
       setRoles(rolesRes?.data ?? rolesRes ?? []);
       const emp = empRes?.data ?? empRes ?? [];
-      setCarers(Array.isArray(emp) ? emp : emp.rows ?? []);
+      setCarers(sortByName(Array.isArray(emp) ? emp : emp.rows ?? []));
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load users.');
     } finally {
@@ -141,7 +142,7 @@ export default function UsersList() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-800">Users & Logins</h1>
+          <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">Users & Logins</h1>
           <p className="text-sm text-slate-500">
             Create login accounts for your office staff and assign their roles.
           </p>
@@ -152,7 +153,7 @@ export default function UsersList() {
         </Button>
       </div>
 
-      <div className="relative max-w-sm">
+      <div className="relative w-full sm:max-w-sm">
         <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
         <Input
           placeholder="Search users..."

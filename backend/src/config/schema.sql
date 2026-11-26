@@ -294,14 +294,19 @@ CREATE TABLE IF NOT EXISTS care_visits (
   import_id   INT NULL,
   employee_id VARCHAR(20) NULL,                        -- carer
   carer_name  VARCHAR(150) NULL,
+  carer_first_name  VARCHAR(100) NULL,
+  carer_last_name   VARCHAR(100) NULL,
   client_id   VARCHAR(20) NULL,
   client_name VARCHAR(150) NULL,
+  client_first_name VARCHAR(100) NULL,
+  client_last_name  VARCHAR(100) NULL,
   visit_date  DATE NULL,
-  week_label  VARCHAR(30) NULL,
+  week_label  VARCHAR(30) NULL,                        -- Period from rota sheet
+  time_slot   VARCHAR(50) NULL,                        -- Time label from rota sheet
   start_time  TIME NULL,
   end_time    TIME NULL,
   minutes     INT NULL,
-  hours       DECIMAL(6,2) NULL,
+  hours       DECIMAL(6,2) NULL,                      -- Call Time/HR
   status      ENUM('scheduled','completed','absent','cancelled') NOT NULL DEFAULT 'scheduled',
   completed_at TIMESTAMP NULL,
   completed_by INT NULL,

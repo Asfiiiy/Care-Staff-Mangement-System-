@@ -9,6 +9,7 @@ async function grid(req, res) {
       employeeIds: req.query.employeeIds,
       from: req.query.from,
       to: req.query.to,
+      rotaPeriodId: req.query.rotaPeriodId,
     });
     return success(res, result, 'Attendance retrieved');
   } catch (err) {
@@ -23,6 +24,7 @@ async function generate(req, res) {
       employeeIds: req.body.employeeIds,
       from: req.body.from,
       to: req.body.to,
+      rotaPeriodId: req.body.rotaPeriodId,
     });
     return success(res, result, 'Attendance generated from visits');
   } catch (err) {
@@ -33,7 +35,10 @@ async function generate(req, res) {
 
 async function rotaRange(req, res) {
   try {
-    const result = await attendanceService.rotaRange({ employeeIds: req.query.employeeIds });
+    const result = await attendanceService.rotaRange({
+      employeeIds: req.query.employeeIds,
+      rotaPeriodId: req.query.rotaPeriodId,
+    });
     return success(res, result, 'Rota range retrieved');
   } catch (err) {
     logger.error('Attendance rota range failed:', err.message);

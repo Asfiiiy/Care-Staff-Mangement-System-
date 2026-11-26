@@ -7,6 +7,8 @@ import api from '../../api/axios';
 
 const MODULES = [
   'employees',
+  'clients',
+  'visits',
   'attendance',
   'payroll',
   'invoices',
@@ -135,7 +137,7 @@ export default function RoleForm() {
       </button>
 
       <div>
-        <h1 className="text-2xl font-semibold text-slate-800">
+        <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">
           {isEdit ? 'Edit Role' : 'New Role'}
         </h1>
         <p className="text-sm text-slate-500">

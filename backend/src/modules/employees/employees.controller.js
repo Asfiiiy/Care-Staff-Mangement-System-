@@ -11,6 +11,7 @@ async function list(req, res) {
       department,
       is_active,
       attendance,
+      utr: req.query.utr,
     });
     return success(res, employees, 'Employees retrieved successfully');
   } catch (err) {
@@ -94,6 +95,18 @@ async function setAttendance(req, res) {
   }
 }
 
+async function setUtr(req, res) {
+  try {
+    const enabled = req.body?.enabled === true || req.body?.enabled === 1 || req.body?.enabled === '1';
+    const employee = await employeesService.setUtrEnabled(req.params.id, enabled);
+    if (!employee) return error(res, 'Employee not found', 404);
+    return success(res, employee, enabled ? 'Added to UTR' : 'Removed from UTR');
+  } catch (err) {
+    logger.error('Set UTR flag failed:', err.message);
+    return error(res, err.message || 'Failed to update UTR flag', err.statusCode || 500);
+  }
+}
+
 async function bulkRemove(req, res) {
   try {
     const ids = req.body?.ids;
@@ -108,4 +121,4 @@ async function bulkRemove(req, res) {
   }
 }
 
-module.exports = { list, getOne, create, update, setAttendance, remove, bulkRemove };
+module.exports = { list, getOne, create, update, setAttendance, setUtr, remove, bulkRemove };

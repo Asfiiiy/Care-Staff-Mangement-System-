@@ -1,4 +1,5 @@
 const pool = require('../../config/db');
+const { toYmd } = require('../visits/visit-diff');
 
 const VALID_STATUSES = ['P', 'A', 'H', 'SL', 'OFF'];
 // Statuses an admin sets by hand that auto-generation must never overwrite.
@@ -50,8 +51,18 @@ async function fetchStaff(ids) {
   }));
 }
 
+function visitWhere(rotaPeriodId) {
+  const clauses = ['is_active = 1'];
+  const params = [];
+  if (rotaPeriodId) {
+    clauses.push('rota_period_id = ?');
+    params.push(rotaPeriodId);
+  }
+  return { sql: clauses.join(' AND '), params };
+}
+
 // Build the attendance matrix for selected staff over a date range.
-async function grid({ employeeIds, from, to } = {}) {
+async function grid({ employeeIds, from, to, rotaPeriodId } = {}) {
   const ids = normalizeIds(employeeIds);
   const dates = listDates(from, to);
   const staff = await fetchStaff(ids);
@@ -77,12 +88,13 @@ async function grid({ employeeIds, from, to } = {}) {
       if (cells[r.employee_id]) cells[r.employee_id][r.d] = r.status;
     });
 
+    const vw = visitWhere(rotaPeriodId);
     const [visits] = await pool.query(
       `SELECT employee_id, DATE_FORMAT(visit_date, '%Y-%m-%d') AS d, COUNT(*) AS c
          FROM care_visits
-        WHERE employee_id IN (?) AND visit_date BETWEEN ? AND ?
+        WHERE employee_id IN (?) AND visit_date BETWEEN ? AND ? AND ${vw.sql}
         GROUP BY employee_id, visit_date`,
-      [ids, fromD, toD]
+      [ids, fromD, toD, ...vw.params]
     );
     visits.forEach((v) => {
       if (visitDays[v.employee_id]) visitDays[v.employee_id][v.d] = v.c;
@@ -92,24 +104,34 @@ async function grid({ employeeIds, from, to } = {}) {
   return { dates, staff, cells, visitDays };
 }
 
-// Earliest / latest rota (care visit) date for the selected staff.
-// Used to default the attendance sheet to the real rota span instead of a filter.
-async function rotaRange({ employeeIds } = {}) {
+// Date span for attendance — from rota period calendar or active visits.
+async function rotaRange({ employeeIds, rotaPeriodId } = {}) {
+  if (rotaPeriodId) {
+    const [[period]] = await pool.query(
+      `SELECT start_date, end_date FROM rota_periods WHERE id = ? LIMIT 1`,
+      [rotaPeriodId]
+    );
+    if (period) {
+      return { from: toYmd(period.start_date), to: toYmd(period.end_date) };
+    }
+  }
+
   const ids = normalizeIds(employeeIds);
   if (!ids.length) return { from: null, to: null };
+  const vw = visitWhere(rotaPeriodId);
   const [[row]] = await pool.query(
     `SELECT DATE_FORMAT(MIN(visit_date), '%Y-%m-%d') AS minDate,
             DATE_FORMAT(MAX(visit_date), '%Y-%m-%d') AS maxDate
        FROM care_visits
-      WHERE employee_id IN (?)`,
-    [ids]
+      WHERE employee_id IN (?) AND ${vw.sql}`,
+    [ids, ...vw.params]
   );
   return { from: row?.minDate ?? null, to: row?.maxDate ?? null };
 }
 
 // Auto-fill attendance from the rota: a day with >=1 visit = Present (P),
 // otherwise Absent (A). Manually-set leave/holiday/off days are preserved.
-async function generate({ employeeIds, from, to } = {}) {
+async function generate({ employeeIds, from, to, rotaPeriodId } = {}) {
   const ids = normalizeIds(employeeIds);
   const dates = listDates(from, to);
   if (!ids.length) {
@@ -129,12 +151,13 @@ async function generate({ employeeIds, from, to } = {}) {
   const toD = dates[dates.length - 1].date;
 
   // Which (employee, date) pairs have at least one visit.
+  const vw = visitWhere(rotaPeriodId);
   const [visits] = await pool.query(
     `SELECT employee_id, DATE_FORMAT(visit_date, '%Y-%m-%d') AS d
        FROM care_visits
-      WHERE employee_id IN (?) AND visit_date BETWEEN ? AND ?
+      WHERE employee_id IN (?) AND visit_date BETWEEN ? AND ? AND ${vw.sql}
       GROUP BY employee_id, visit_date`,
-    [ids, fromD, toD]
+    [ids, fromD, toD, ...vw.params]
   );
   const hasVisit = new Set(visits.map((v) => `${v.employee_id}|${v.d}`));
 
@@ -161,7 +184,28 @@ async function generate({ employeeIds, from, to } = {}) {
     );
   }
 
-  return grid({ employeeIds: ids, from, to });
+  return grid({ employeeIds: ids, from, to, rotaPeriodId });
+}
+
+/** After a rota sheet import, refresh attendance for all opted-in employees. */
+async function syncAfterRotaImport(rotaPeriodId) {
+  if (!rotaPeriodId) return { updated: 0 };
+  const [[period]] = await pool.query(
+    `SELECT id, start_date, end_date FROM rota_periods WHERE id = ? LIMIT 1`,
+    [rotaPeriodId]
+  );
+  if (!period) return { updated: 0 };
+
+  const [staff] = await pool.query(
+    `SELECT employee_id FROM employees WHERE attendance_enabled = 1`
+  );
+  const ids = staff.map((s) => s.employee_id);
+  if (!ids.length) return { updated: 0 };
+
+  const from = toYmd(period.start_date);
+  const to = toYmd(period.end_date);
+  await generate({ employeeIds: ids, from, to, rotaPeriodId });
+  return { updated: ids.length, from, to, rotaPeriodId };
 }
 
 // Set / override a single attendance cell (admin).
@@ -229,4 +273,5 @@ module.exports = {
   setCell,
   listForEmployee,
   rotaRange,
+  syncAfterRotaImport,
 };

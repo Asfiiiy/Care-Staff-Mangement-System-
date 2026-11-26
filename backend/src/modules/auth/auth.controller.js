@@ -51,4 +51,45 @@ async function me(req, res) {
   }
 }
 
-module.exports = { login, refresh, logout, me };
+async function updateProfile(req, res) {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return error(res, 'Validation failed', 422, errors.array());
+    }
+
+    const { name, email, current_password, new_password } = req.body;
+    const result = await authService.updateProfile(req.user.id, {
+      name,
+      email,
+      current_password,
+      new_password,
+    });
+    return success(res, result, 'Profile updated successfully');
+  } catch (err) {
+    logger.error('Update profile failed:', err.message);
+    return error(res, err.message || 'Failed to update profile', err.statusCode || 500);
+  }
+}
+
+async function uploadAvatar(req, res) {
+  try {
+    const result = await authService.updateAvatar(req.user.id, req.file);
+    return success(res, result, 'Profile picture updated successfully');
+  } catch (err) {
+    logger.error('Upload avatar failed:', err.message);
+    return error(res, err.message || 'Failed to upload profile picture', err.statusCode || 500);
+  }
+}
+
+async function deleteAvatar(req, res) {
+  try {
+    const result = await authService.removeAvatar(req.user.id);
+    return success(res, result, 'Profile picture removed successfully');
+  } catch (err) {
+    logger.error('Remove avatar failed:', err.message);
+    return error(res, err.message || 'Failed to remove profile picture', err.statusCode || 500);
+  }
+}
+
+module.exports = { login, refresh, logout, me, updateProfile, uploadAvatar, deleteAvatar };

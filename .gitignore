@@ -4,6 +4,11 @@ backend/node_modules/
 frontend/dist/
 .env
 backend/.env
+backend/.env.bak
 frontend/.env
 *.log
 .DS_Store
+
+# Local database dumps (contain live data)
+carepulse-db.sql
+carepulse.sql

@@ -36,6 +36,7 @@ async function map(req, res) {
       mapping,
       module,
       assign_employee_id: assignEmployeeId,
+      rota_period_id: rotaPeriodId,
     } = req.body;
     if (!importId) {
       return error(res, 'import_id is required', 400);
@@ -47,7 +48,8 @@ async function map(req, res) {
       importId,
       mapping,
       module,
-      assignEmployeeId
+      assignEmployeeId,
+      rotaPeriodId
     );
     return success(res, result, 'Column mapping saved');
   } catch (err) {

@@ -2,6 +2,7 @@ import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { createBrowserRouter } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
 import { usePermission } from '../hooks/usePermission';
+import { canAccessStaffPayroll } from '../constants/staffPayroll';
 
 import AuthLayout from '../layouts/AuthLayout';
 import DashboardLayout from '../layouts/DashboardLayout';
@@ -16,12 +17,33 @@ import UsersList from '../pages/users/UsersList';
 import ImportSheet from '../pages/import/ImportSheet';
 import VisitsList from '../pages/visits/VisitsList';
 import MyVisits from '../pages/visits/MyVisits';
+import RotaExport from '../pages/visits/RotaExport';
+import RotaPeriods from '../pages/rota-periods/RotaPeriods';
 import Attendance from '../pages/attendance/Attendance';
 import MyAttendance from '../pages/attendance/MyAttendance';
 import PayrollList from '../pages/payroll/PayrollList';
+import PayrollPeriodList from '../pages/payroll/PayrollPeriodList';
 import Payslip from '../pages/payroll/Payslip';
 import MyPayslips from '../pages/payroll/MyPayslips';
+import UtrList from '../pages/utr/UtrList';
+import UtrForm from '../pages/utr/UtrForm';
+import UtrView from '../pages/utr/UtrView';
+import ClientList from '../pages/clients/ClientList';
+import ClientForm from '../pages/clients/ClientForm';
+import PrivateClientForm from '../pages/clients/PrivateClientForm';
+import InvoiceList from '../pages/invoices/InvoiceList';
+import InvoiceTemplate from '../pages/invoices/InvoiceTemplate';
+import InvoiceView from '../pages/invoices/InvoiceView';
+import PrivateVisitsList from '../pages/private-visits/PrivateVisitsList';
+import PrivateInvoiceList from '../pages/private-invoices/PrivateInvoiceList';
+import PrivateInvoiceView from '../pages/private-invoices/PrivateInvoiceView';
+import Settings from '../pages/settings/Settings';
 import NotFound from '../pages/NotFound';
+import Landing from '../pages/Landing';
+import LegalLayout from '../layouts/LegalLayout';
+import PrivacyPolicy from '../pages/legal/PrivacyPolicy';
+import TermsOfService from '../pages/legal/TermsOfService';
+import CookiePolicy from '../pages/legal/CookiePolicy';
 
 // --- Route guards -----------------------------------------------------
 
@@ -47,6 +69,13 @@ function PermissionRoute({ module, action = 'read', adminOnly = false }) {
   return <Outlet />;
 }
 
+/** Staff Payroll (own slips) — only allowlisted logins e.g. hassan0114. */
+function StaffPayrollRoute() {
+  const user = useAuthStore((s) => s.user);
+  if (!canAccessStaffPayroll(user)) return <Navigate to="/dashboard" replace />;
+  return <Outlet />;
+}
+
 // --- Simple placeholder for modules not yet implemented ---------------
 
 function Placeholder({ title }) {
@@ -61,6 +90,15 @@ function Placeholder({ title }) {
 }
 
 export const router = createBrowserRouter([
+  { path: '/', element: <Landing /> },
+  {
+    element: <LegalLayout />,
+    children: [
+      { path: '/privacy', element: <PrivacyPolicy /> },
+      { path: '/terms', element: <TermsOfService /> },
+      { path: '/cookies', element: <CookiePolicy /> },
+    ],
+  },
   {
     element: <PublicOnlyRoute />,
     children: [
@@ -76,13 +114,26 @@ export const router = createBrowserRouter([
       {
         element: <DashboardLayout />,
         children: [
-          { index: true, element: <Navigate to="/dashboard" replace /> },
           { path: '/dashboard', element: <Dashboard /> },
 
           // Carer self-service: any authenticated user; page handles "not linked".
           { path: '/my-visits', element: <MyVisits /> },
           { path: '/my-attendance', element: <MyAttendance /> },
-          { path: '/my-payslips', element: <MyPayslips /> },
+          {
+            element: <StaffPayrollRoute />,
+            children: [{ path: '/my-payslips', element: <MyPayslips /> }],
+          },
+
+          {
+            element: <PermissionRoute module="clients" action="read" />,
+            children: [
+              { path: '/clients', element: <ClientList /> },
+              { path: '/clients/new', element: <ClientForm /> },
+              { path: '/clients/private/new', element: <PrivateClientForm /> },
+              { path: '/clients/private/:id/edit', element: <PrivateClientForm /> },
+              { path: '/clients/:id/edit', element: <ClientForm /> },
+            ],
+          },
 
           {
             element: <PermissionRoute module="employees" action="read" />,
@@ -105,36 +156,64 @@ export const router = createBrowserRouter([
 
           {
             element: <PermissionRoute module="visits" action="read" />,
-            children: [{ path: '/visits', element: <VisitsList /> }],
+            children: [
+              { path: '/visits', element: <VisitsList /> },
+              { path: '/rota-export', element: <RotaExport /> },
+              { path: '/private-visits', element: <PrivateVisitsList /> },
+              { path: '/rota-periods', element: <RotaPeriods /> },
+            ],
           },
 
           {
             element: <PermissionRoute module="payroll" action="read" />,
-            children: [{ path: '/payroll', element: <PayrollList /> }],
+            children: [
+              { path: '/payroll', element: <PayrollList /> },
+              { path: '/payroll-period', element: <PayrollPeriodList /> },
+              { path: '/utr', element: <UtrList /> },
+              { path: '/utr/new', element: <UtrForm /> },
+              { path: '/utr/:id', element: <UtrView /> },
+            ],
           },
 
           {
             element: <PermissionRoute module="attendance" action="read" />,
             children: [{ path: '/attendance', element: <Attendance /> }],
           },
-          { path: '/invoices', element: <Placeholder title="Invoices" /> },
+          {
+            element: <PermissionRoute module="invoices" action="read" />,
+            children: [
+              { path: '/invoices', element: <InvoiceList /> },
+              { path: '/private-invoices', element: <PrivateInvoiceList /> },
+              { path: '/invoice-template', element: <InvoiceTemplate /> },
+            ],
+          },
           {
             element: <PermissionRoute module="import" action="create" />,
             children: [{ path: '/import', element: <ImportSheet /> }],
           },
           { path: '/page-builder', element: <Placeholder title="Page Builder" /> },
           { path: '/search', element: <Placeholder title="Search" /> },
-          { path: '/settings', element: <Placeholder title="Settings" /> },
+          { path: '/settings', element: <Settings /> },
         ],
       },
 
+      {
+        element: <PermissionRoute module="invoices" action="read" />,
+        children: [
+          { path: '/invoices/:id', element: <InvoiceView /> },
+          { path: '/private-invoices/:id', element: <PrivateInvoiceView /> },
+        ],
+      },
       // Standalone (no app chrome) so it prints cleanly.
       {
         element: <PermissionRoute module="payroll" action="read" />,
         children: [{ path: '/payslips/:id', element: <Payslip /> }],
       },
-      // Carer's own payslip — authenticated only; the API scopes it to them.
-      { path: '/my-payslips/:id', element: <Payslip /> },
+      // Carer's own payslip — allowlisted staff only; API scopes to their linked employee.
+      {
+        element: <StaffPayrollRoute />,
+        children: [{ path: '/my-payslips/:id', element: <Payslip /> }],
+      },
     ],
   },
   { path: '*', element: <NotFound /> },

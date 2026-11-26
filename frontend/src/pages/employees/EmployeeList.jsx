@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Plus, Pencil, Trash2, Search, CalendarCheck, CalendarX } from 'lucide-react';
+import { Plus, Pencil, Trash2, Search, Upload } from 'lucide-react';
 import Table from '../../components/ui/Table';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import Modal from '../../components/ui/Modal';
-import { StatusBadge } from '../../components/ui/Badge';
 import PermissionGate from '../../components/PermissionGate';
 import api from '../../api/axios';
+import { sortByName } from '../../utils/sortByName';
 
 export default function EmployeeList() {
   const navigate = useNavigate();
@@ -20,13 +20,49 @@ export default function EmployeeList() {
   const [selected, setSelected] = useState(() => new Set());
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [attendanceBusy, setAttendanceBusy] = useState('');
+  const [utrBusy, setUtrBusy] = useState('');
+
+  async function toggleAttendance(employee) {
+    const id = employee.employee_id;
+    const next = !employee.attendance_enabled;
+    setAttendanceBusy(id);
+    setError('');
+    try {
+      await api.patch(`/employees/${encodeURIComponent(id)}/attendance`, { enabled: next });
+      setEmployees((prev) =>
+        prev.map((e) => (e.employee_id === id ? { ...e, attendance_enabled: next ? 1 : 0 } : e))
+      );
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to update attendance setting.');
+    } finally {
+      setAttendanceBusy('');
+    }
+  }
+
+  async function toggleUtr(employee) {
+    const id = employee.employee_id;
+    const next = !employee.utr_enabled;
+    setUtrBusy(id);
+    setError('');
+    try {
+      await api.patch(`/employees/${encodeURIComponent(id)}/utr`, { enabled: next });
+      setEmployees((prev) =>
+        prev.map((e) => (e.employee_id === id ? { ...e, utr_enabled: next ? 1 : 0 } : e))
+      );
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to update UTR setting.');
+    } finally {
+      setUtrBusy('');
+    }
+  }
 
   async function load() {
     setLoading(true);
     setError('');
     try {
       const { data } = await api.get('/employees');
-      setEmployees(data?.data ?? data ?? []);
+      setEmployees(sortByName(data?.data ?? data ?? []));
       setSelected(new Set());
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load employees.');
@@ -42,12 +78,14 @@ export default function EmployeeList() {
   async function confirmDelete() {
     if (!toDelete) return;
     setDeleting(true);
+    setError('');
     try {
-      await api.delete(`/employees/${toDelete.id}`);
+      await api.delete(`/employees/${encodeURIComponent(toDelete.employee_id)}`);
       setToDelete(null);
-      load();
+      await load();
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to delete employee.');
+      setToDelete(null);
     } finally {
       setDeleting(false);
     }
@@ -66,29 +104,23 @@ export default function EmployeeList() {
     }
   }
 
-  async function toggleAttendance(employee) {
-    const enabled = !employee.attendance_enabled;
-    // optimistic update
-    setEmployees((prev) =>
-      prev.map((e) =>
-        e.employee_id === employee.employee_id
-          ? { ...e, attendance_enabled: enabled ? 1 : 0 }
-          : e
-      )
-    );
-    try {
-      await api.patch(`/employees/${employee.employee_id}/attendance`, { enabled });
-    } catch (err) {
-      setError(err.response?.data?.message || 'Failed to update attendance setting.');
-      load(); // re-sync on failure
-    }
-  }
-
   const filtered = useMemo(() => {
     if (!search.trim()) return employees;
     const q = search.toLowerCase();
     return employees.filter((e) =>
-      [e.employee_id, e.first_name, e.last_name, e.email, e.department, e.role]
+      [
+        e.employee_id,
+        e.employee_no,
+        e.first_name,
+        e.last_name,
+        e.ni_number,
+        e.ni_table,
+        e.address,
+        e.user_name,
+        e.email,
+        e.role,
+        e.hourly_rate,
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q))
     );
@@ -139,53 +171,107 @@ export default function EmployeeList() {
       },
       { accessorKey: 'employee_id', header: 'Employee ID' },
       {
-        id: 'name',
-        header: 'Name',
-        accessorFn: (row) =>
-          `${row.first_name ?? ''} ${row.last_name ?? ''}`.trim(),
+        accessorKey: 'employee_no',
+        header: 'Employee no',
+        cell: ({ getValue }) => getValue() || '—',
       },
-      { accessorKey: 'email', header: 'Email' },
-      { accessorKey: 'department', header: 'Department' },
-      { accessorKey: 'role', header: 'Job Role' },
+      { accessorKey: 'first_name', header: 'Carer Forename' },
+      { accessorKey: 'last_name', header: 'Carer Surname' },
       {
-        accessorKey: 'is_active',
-        header: 'Status',
-        cell: ({ getValue }) => <StatusBadge active={Boolean(getValue())} />,
+        id: 'employee',
+        header: 'Employee',
+        accessorFn: (row) =>
+          [row.first_name, row.last_name].filter(Boolean).join(' ').trim() || '—',
+      },
+      {
+        accessorKey: 'ni_number',
+        header: 'National Insurance No.',
+        cell: ({ getValue }) => getValue() || '—',
+      },
+      {
+        accessorKey: 'address',
+        header: 'Address',
+        cell: ({ getValue }) => {
+          const v = getValue();
+          if (!v) return '—';
+          const s = String(v);
+          return s.length > 40 ? `${s.slice(0, 40)}…` : s;
+        },
+      },
+      {
+        accessorKey: 'ni_table',
+        header: 'NI table',
+        cell: ({ getValue }) => getValue() || '—',
+      },
+      {
+        id: 'user_name',
+        header: 'User Name',
+        accessorFn: (row) => row.user_name || row.login_email || row.email || '',
+      },
+      {
+        id: 'password',
+        header: 'Password',
+        enableSorting: false,
+        cell: ({ row }) =>
+          row.original.has_login ? (
+            row.original.password ? (
+              <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700">
+                {row.original.password}
+              </code>
+            ) : (
+              <span className="text-slate-500">Set</span>
+            )
+          ) : (
+            <span className="text-slate-400">—</span>
+          ),
       },
       {
         id: 'attendance',
         header: 'Attendance',
         enableSorting: false,
         cell: ({ row }) => {
-          const on = Boolean(row.original.attendance_enabled);
+          const on = !!row.original.attendance_enabled;
+          const busy = attendanceBusy === row.original.employee_id;
           return (
-            <PermissionGate
-              module="employees"
-              action="update"
-              fallback={
-                <span className={on ? 'text-green-600' : 'text-slate-400'}>
-                  {on ? 'Tracked' : '—'}
-                </span>
-              }
-            >
+            <PermissionGate module="employees" action="update">
               <button
+                type="button"
                 onClick={() => toggleAttendance(row.original)}
-                className={
+                disabled={busy}
+                className={`rounded-full px-2.5 py-1 text-xs font-semibold transition-colors ${
                   on
-                    ? 'inline-flex items-center gap-1.5 rounded-md border border-green-200 bg-green-50 px-2.5 py-1 text-xs font-medium text-green-700 hover:bg-green-100'
-                    : 'inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-500 hover:bg-slate-50'
-                }
-                title={on ? 'Remove from attendance' : 'Add to attendance'}
+                    ? 'bg-green-100 text-green-700 hover:bg-green-200'
+                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                } disabled:opacity-50`}
+                title={on ? 'Remove from attendance tracking' : 'Add to attendance tracking'}
               >
-                {on ? (
-                  <>
-                    <CalendarCheck className="h-3.5 w-3.5" /> Tracked
-                  </>
-                ) : (
-                  <>
-                    <CalendarX className="h-3.5 w-3.5" /> Add
-                  </>
-                )}
+                {busy ? '…' : on ? 'Added' : 'Add'}
+              </button>
+            </PermissionGate>
+          );
+        },
+      },
+      {
+        id: 'utr',
+        header: 'UTR',
+        enableSorting: false,
+        cell: ({ row }) => {
+          const on = !!row.original.utr_enabled;
+          const busy = utrBusy === row.original.employee_id;
+          return (
+            <PermissionGate module="employees" action="update">
+              <button
+                type="button"
+                onClick={() => toggleUtr(row.original)}
+                disabled={busy}
+                className={`rounded-full px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  on
+                    ? 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200'
+                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200'
+                } disabled:opacity-50`}
+                title={on ? 'Remove from UTR Remittance Advice' : 'Enable for UTR Remittance Advice'}
+              >
+                {busy ? '…' : on ? 'Added' : 'Add'}
               </button>
             </PermissionGate>
           );
@@ -199,7 +285,10 @@ export default function EmployeeList() {
           <div className="flex items-center gap-1">
             <PermissionGate module="employees" action="update">
               <button
-                onClick={() => navigate(`/employees/${row.original.id}/edit`)}
+                type="button"
+                onClick={() =>
+                  navigate(`/employees/${encodeURIComponent(row.original.employee_id)}/edit`)
+                }
                 className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-primary"
                 title="Edit"
               >
@@ -208,6 +297,7 @@ export default function EmployeeList() {
             </PermissionGate>
             <PermissionGate module="employees" action="delete">
               <button
+                type="button"
                 onClick={() => setToDelete(row.original)}
                 className="rounded p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
                 title="Delete"
@@ -219,28 +309,37 @@ export default function EmployeeList() {
         ),
       },
     ],
-    [navigate, selected, allSelected]
+    [navigate, selected, allSelected, attendanceBusy, utrBusy]
   );
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-800">Employees</h1>
+          <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">Employees</h1>
           <p className="text-sm text-slate-500">
-            Manage your organisation&apos;s staff records.
+            Manage staff records. Import sheets with Employee ID, Employee no, Carer Forename /
+            Surname, NI, Address, User Name and Password.
           </p>
         </div>
-        <PermissionGate module="employees" action="create">
-          <Button onClick={() => navigate('/employees/new')}>
-            <Plus className="h-4 w-4" />
-            Add Employee
-          </Button>
-        </PermissionGate>
+        <div className="flex flex-wrap gap-2">
+          <PermissionGate module="import" action="create">
+            <Button variant="secondary" onClick={() => navigate('/import')}>
+              <Upload className="h-4 w-4" />
+              Import sheet
+            </Button>
+          </PermissionGate>
+          <PermissionGate module="employees" action="create">
+            <Button onClick={() => navigate('/employees/new')}>
+              <Plus className="h-4 w-4" />
+              Add Employee
+            </Button>
+          </PermissionGate>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative max-w-sm flex-1">
+        <div className="relative w-full flex-1 sm:max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             placeholder="Search employees..."
@@ -271,7 +370,7 @@ export default function EmployeeList() {
         <Table
           columns={columns}
           data={filtered}
-          emptyMessage="No employees yet. Add your first one."
+          emptyMessage="No employees yet. Add your first one or import a sheet."
         />
       )}
 

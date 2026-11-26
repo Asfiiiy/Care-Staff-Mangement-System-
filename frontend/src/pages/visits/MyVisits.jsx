@@ -1,16 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Loader2, CheckCircle2, Clock, CalendarDays } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Loader2, CalendarDays, Clock } from 'lucide-react';
 import Input from '../../components/ui/Input';
-import Badge from '../../components/ui/Badge';
+import Button from '../../components/ui/Button';
 import api from '../../api/axios';
 import { useAuthStore } from '../../store/authStore';
-
-const STATUS = {
-  scheduled: { label: 'Scheduled', variant: 'warning' },
-  completed: { label: 'Completed', variant: 'success' },
-  absent: { label: 'Absent', variant: 'danger' },
-  cancelled: { label: 'Cancelled', variant: 'default' },
-};
 
 function todayStr() {
   const d = new Date();
@@ -20,142 +13,217 @@ function todayStr() {
 }
 
 function fmtDate(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value).slice(0, 10);
+  return d.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function fmtPeriodDate(value) {
   if (!value) return '';
   const d = new Date(value);
-  return Number.isNaN(d.getTime())
-    ? String(value)
-    : d.toLocaleDateString('en-GB', {
-        weekday: 'short',
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      });
+  if (Number.isNaN(d.getTime())) return String(value).slice(0, 10);
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-// Stable per-day key (local time) for grouping.
-function dayKey(value) {
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return String(value);
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${d.getFullYear()}-${m}-${day}`;
+function fmtTime(t) {
+  if (!t) return '—';
+  return String(t).slice(0, 5);
 }
 
-const t = (v) => (v ? String(v).slice(0, 5) : '—');
+const EMPTY = { rows: [], total: 0, page: 1, pageSize: 50, totalPages: 1, totalHours: 0 };
 
 export default function MyVisits() {
   const user = useAuthStore((s) => s.user);
-  // '' = show all of my visits; otherwise a single yyyy-mm-dd day.
   const [date, setDate] = useState('');
-  const [rows, setRows] = useState([]);
+  const [periodFilter, setPeriodFilter] = useState('');
+  const [periodReady, setPeriodReady] = useState(false);
+  const [currentPeriod, setCurrentPeriod] = useState(null);
+  const [data, setData] = useState(EMPTY);
   const [linked, setLinked] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [savingId, setSavingId] = useState(null);
+  const [page, setPage] = useState(1);
+  const pageSize = 50;
+
+  useEffect(() => {
+    api
+      .get('/visits/mine/periods')
+      .then(({ data: res }) => {
+        const payload = res?.data ?? res ?? {};
+        const list = Array.isArray(payload) ? payload : payload.periods ?? [];
+        const arr = Array.isArray(list) ? list : [];
+        const current =
+          (!Array.isArray(payload) && payload.current) ||
+          arr.find((p) => p.is_current) ||
+          arr[0] ||
+          null;
+        setCurrentPeriod(current || null);
+        if (current?.id != null) setPeriodFilter(String(current.id));
+      })
+      .catch(() => {})
+      .finally(() => setPeriodReady(true));
+  }, []);
 
   const load = useCallback(async () => {
+    if (!periodReady) return;
+    // Wait until current period is resolved so we never flash all/old visits.
+    if (!periodFilter) {
+      setData(EMPTY);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError('');
     try {
-      const { data } = await api.get('/visits/mine', {
-        params: date ? { date } : {},
+      const { data: res } = await api.get('/visits/mine', {
+        params: {
+          date: date || undefined,
+          page,
+          pageSize,
+        },
       });
-      const payload = data?.data ?? data;
-      setRows(payload?.rows ?? []);
+      const payload = res?.data ?? res;
+      if (payload?.period) setCurrentPeriod(payload.period);
+      setData({
+        rows: payload?.rows ?? [],
+        total: payload?.total ?? 0,
+        page: payload?.page ?? 1,
+        pageSize: payload?.pageSize ?? pageSize,
+        totalPages: payload?.totalPages ?? 1,
+        totalHours: payload?.totalHours ?? 0,
+      });
       setLinked(payload?.linked !== false);
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load your visits.');
     } finally {
       setLoading(false);
     }
-  }, [date]);
+  }, [date, periodFilter, page, periodReady]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  async function mark(id, status) {
-    setSavingId(id);
-    try {
-      const { data } = await api.patch(`/visits/${id}/status`, { status });
-      const updated = data?.data ?? data;
-      setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...updated } : r)));
-    } catch (err) {
-      setError(err.response?.data?.message || 'Failed to update visit.');
-    } finally {
-      setSavingId(null);
-    }
-  }
+  useEffect(() => {
+    setPage(1);
+  }, [date, periodFilter]);
 
-  const total = rows.length;
-  const done = rows.filter((r) => r.status === 'completed').length;
-
-  // Group visits by day so the carer sees every scheduled day at a glance.
-  const groups = [];
-  const indexByKey = new Map();
-  for (const r of rows) {
-    const key = dayKey(r.visit_date);
-    if (!indexByKey.has(key)) {
-      indexByKey.set(key, groups.length);
-      groups.push({ key, label: fmtDate(r.visit_date), items: [] });
-    }
-    groups[indexByKey.get(key)].items.push(r);
-  }
+  const rows = data.rows;
 
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-semibold text-slate-800">My Visits</h1>
+        <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">My Visits</h1>
         <p className="text-sm text-slate-500">
-          {user?.carer_name ? `${user.carer_name} · ` : ''}Mark each visit complete as
-          you finish it.
+          {user?.carer_name ? `${user.carer_name} · ` : ''}
+          Your rota — read only.
         </p>
       </div>
 
       {!linked ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-800">
-          Your login isn't linked to a carer record yet. Please ask your administrator to
+          Your login isn&apos;t linked to a carer record yet. Please ask your administrator to
           link your account so your visits appear here.
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              onClick={() => setDate('')}
-              className={`rounded-lg border px-3 py-2 text-sm font-medium ${
-                date === ''
-                  ? 'border-primary bg-primary text-white'
-                  : 'border-slate-300 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              All my visits
-            </button>
-            <div className="flex items-center gap-2">
-              <CalendarDays className="h-4 w-4 text-slate-400" />
-              <Input
-                type="date"
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="w-auto"
-              />
-              <button
-                onClick={() => setDate(todayStr())}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
-              >
-                Today
-              </button>
+          <div className="grid grid-cols-2 gap-3 sm:gap-4">
+            <div className="card flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:gap-4 sm:p-5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-100 text-indigo-600 sm:h-12 sm:w-12">
+                <CalendarDays className="h-5 w-5 sm:h-6 sm:w-6" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs text-slate-500 sm:text-sm">Period Visits</p>
+                <p className="truncate text-lg font-semibold text-slate-800 sm:text-2xl">
+                  {loading ? (
+                    <Loader2 className="inline h-5 w-5 animate-spin text-slate-300" />
+                  ) : (
+                    data.total.toLocaleString()
+                  )}
+                </p>
+              </div>
             </div>
-            <div className="text-sm text-slate-500">
-              <span className="font-semibold text-slate-800">{done}</span> of{' '}
-              <span className="font-semibold text-slate-800">{total}</span> completed
-              {date === '' ? ' (all dates)' : ''}
+            <div className="card flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:gap-4 sm:p-5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-600 sm:h-12 sm:w-12">
+                <Clock className="h-5 w-5 sm:h-6 sm:w-6" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs text-slate-500 sm:text-sm">Period Hours</p>
+                <p className="truncate text-lg font-semibold text-slate-800 sm:text-2xl">
+                  {loading ? (
+                    <Loader2 className="inline h-5 w-5 animate-spin text-slate-300" />
+                  ) : (
+                    Number(data.totalHours || 0).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })
+                  )}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+            <div className="min-w-0 w-full sm:w-auto sm:max-w-md">
+              <label className="mb-1 block text-xs font-medium text-slate-500">
+                Current period
+              </label>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-800">
+                {currentPeriod ? (
+                  <div className="min-w-0">
+                    <p className="break-words font-medium">{currentPeriod.name}</p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {fmtPeriodDate(currentPeriod.start_date)} –{' '}
+                      {fmtPeriodDate(currentPeriod.end_date)}
+                    </p>
+                  </div>
+                ) : periodReady ? (
+                  <span className="text-slate-400">No period assigned</span>
+                ) : (
+                  <Loader2 className="inline h-4 w-4 animate-spin text-slate-300" />
+                )}
+              </div>
+            </div>
+
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <button
+                type="button"
+                onClick={() => setDate('')}
+                className={`rounded-lg border px-3 py-2 text-sm font-medium ${
+                  date === ''
+                    ? 'border-primary bg-primary text-white'
+                    : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                All dates
+              </button>
+              <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-initial">
+                <CalendarDays className="hidden h-4 w-4 shrink-0 text-slate-400 sm:block" />
+                <Input
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="min-w-0 w-full sm:w-auto"
+                />
+                <button
+                  type="button"
+                  onClick={() => setDate(todayStr())}
+                  className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Today
+                </button>
+              </div>
             </div>
           </div>
 
           {error && (
-            <div className="rounded-lg bg-red-50 px-3 py-2.5 text-sm text-red-700">
-              {error}
-            </div>
+            <div className="rounded-lg bg-red-50 px-3 py-2.5 text-sm text-red-700">{error}</div>
           )}
 
           {loading ? (
@@ -164,85 +232,82 @@ export default function MyVisits() {
             </div>
           ) : rows.length === 0 ? (
             <div className="rounded-xl border border-slate-100 bg-white py-12 text-center text-sm text-slate-400 shadow-card">
-              {date === ''
-                ? 'No visits assigned to you yet.'
-                : 'No visits scheduled for this day.'}
+              {date || periodFilter
+                ? 'No visits match your filters.'
+                : 'No visits on your rota yet.'}
             </div>
           ) : (
-            <div className="space-y-6">
-              {groups.map((g) => {
-                const groupDone = g.items.filter((r) => r.status === 'completed').length;
-                return (
-                  <div key={g.key}>
-                    <div className="mb-2 flex items-center justify-between">
-                      <h2 className="text-sm font-semibold text-slate-700">{g.label}</h2>
-                      <span className="text-xs text-slate-400">
-                        {groupDone}/{g.items.length} done
-                      </span>
-                    </div>
-                    <div className="overflow-x-auto rounded-xl border border-slate-100 bg-white shadow-card">
-                      <table className="min-w-full divide-y divide-slate-100 text-sm">
-                        <thead className="bg-slate-50">
-                          <tr className="text-left font-semibold text-slate-600">
-                            <th className="px-4 py-3">Client</th>
-                            <th className="px-4 py-3">Start</th>
-                            <th className="px-4 py-3">End</th>
-                            <th className="px-4 py-3 text-right">Hours</th>
-                            <th className="px-4 py-3">Status</th>
-                            <th className="px-4 py-3 text-right">Action</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {g.items.map((r) => {
-                            const s = STATUS[r.status] || STATUS.scheduled;
-                            return (
-                              <tr key={r.id} className="hover:bg-slate-50">
-                                <td className="px-4 py-3 font-medium text-slate-700">
-                                  {r.client_name || '—'}
-                                </td>
-                                <td className="px-4 py-3 text-slate-600">
-                                  <span className="inline-flex items-center gap-1">
-                                    <Clock className="h-3.5 w-3.5 text-slate-400" />
-                                    {t(r.start_time)}
-                                  </span>
-                                </td>
-                                <td className="px-4 py-3 text-slate-600">{t(r.end_time)}</td>
-                                <td className="px-4 py-3 text-right text-slate-600">
-                                  {r.hours != null ? Number(r.hours).toFixed(2) : '—'}
-                                </td>
-                                <td className="px-4 py-3">
-                                  <Badge variant={s.variant}>{s.label}</Badge>
-                                </td>
-                                <td className="px-4 py-3 text-right">
-                                  {r.status === 'completed' ? (
-                                    <span className="inline-flex items-center gap-1 text-sm text-green-600">
-                                      <CheckCircle2 className="h-4 w-4" /> Done
-                                    </span>
-                                  ) : (
-                                    <button
-                                      onClick={() => mark(r.id, 'completed')}
-                                      disabled={savingId === r.id}
-                                      className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-hover disabled:opacity-60"
-                                    >
-                                      {savingId === r.id ? (
-                                        <Loader2 className="h-4 w-4 animate-spin" />
-                                      ) : (
-                                        <CheckCircle2 className="h-4 w-4" />
-                                      )}
-                                      Mark complete
-                                    </button>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <>
+              <div className="overflow-x-auto rounded-xl border border-slate-100 bg-white shadow-card">
+                <table className="min-w-full divide-y divide-slate-100 text-sm">
+                  <thead className="bg-slate-50">
+                    <tr className="text-left font-semibold text-slate-600">
+                      <th className="px-4 py-3 whitespace-nowrap">Client First Name</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Client Second Name</th>
+                      <th className="px-4 py-3">Date</th>
+                      <th className="px-4 py-3">Period</th>
+                      <th className="px-4 py-3">Start</th>
+                      <th className="px-4 py-3">End</th>
+                      <th className="px-4 py-3 text-right">Minutes</th>
+                      <th className="px-4 py-3 text-right whitespace-nowrap">Call Time/HR</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {rows.map((r) => (
+                      <tr key={r.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 text-slate-600">
+                          {r.client_first_name || r.client_name?.split(' ')[0] || '—'}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">
+                          {r.client_last_name ||
+                            (r.client_name?.includes(' ')
+                              ? r.client_name.split(' ').slice(1).join(' ')
+                              : '—')}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap text-slate-600">
+                          {fmtDate(r.visit_date)}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">{r.week_label || '—'}</td>
+                        <td className="px-4 py-3 text-slate-600">{fmtTime(r.start_time)}</td>
+                        <td className="px-4 py-3 text-slate-600">{fmtTime(r.end_time)}</td>
+                        <td className="px-4 py-3 text-right text-slate-600">
+                          {r.minutes != null ? Number(r.minutes) : '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-medium text-slate-700">
+                          {r.hours != null ? Number(r.hours).toFixed(2) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-3 text-sm text-slate-500">
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={page <= 1 || loading}
+                    onClick={() => setPage((p) => Math.max(p - 1, 1))}
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                    Prev
+                  </Button>
+                  <span>
+                    Page {page} of {data.totalPages}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={page >= data.totalPages || loading}
+                    onClick={() => setPage((p) => p + 1)}
+                  >
+                    Next
+                    <ChevronRight className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            </>
           )}
         </>
       )}

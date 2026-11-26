@@ -85,13 +85,14 @@ async function create({
 
     const [result] = await connection.query(
       `INSERT INTO users
-         (employee_id, name, email, password_hash, role_id, linked_employee_id, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (employee_id, name, email, password_hash, login_password, role_id, linked_employee_id, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         employeeId,
         name,
         email,
         passwordHash,
+        String(password),
         role_id || null,
         linked_employee_id || null,
         is_active ? 1 : 0,
@@ -167,6 +168,8 @@ async function update(
     }
     fields.push('password_hash = ?');
     params.push(await hashPassword(password));
+    fields.push('login_password = ?');
+    params.push(String(password));
   }
 
   if (fields.length === 0) return findById(id);

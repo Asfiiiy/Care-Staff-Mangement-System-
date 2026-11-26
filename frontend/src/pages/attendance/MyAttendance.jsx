@@ -65,7 +65,7 @@ export default function MyAttendance() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-semibold text-slate-800">My Attendance</h1>
+        <h1 className="text-xl font-semibold text-slate-800 sm:text-2xl">My Attendance</h1>
         <p className="text-sm text-slate-500">
           {user?.carer_name ? `${user.carer_name} · ` : ''}Attendance recorded by your
           office.
